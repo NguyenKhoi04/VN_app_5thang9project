@@ -128,6 +128,11 @@ export default function WritingPracticeWeek1Detail({ navigation, route }: any) {
         setSelectedClass={setSelectedClass}
         navigation={navigation}
         route={route}
+        onBack={() =>
+          navigation?.canGoBack?.()
+            ? navigation.goBack()
+            : navigation?.navigate?.("WritingPracticeClass1")
+        }
       />
 
       {/* Banner Kỹ năng - ĐÃ SỬA */}

@@ -1,5 +1,6 @@
 // backend/server.js
 const express = require('express');
+const path = require('path');
 const mysql = require('mysql2');
 const cors = require('cors');
 
@@ -7,6 +8,8 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+app.use('/text-to-speech', express.static(path.join(__dirname, '../text-to-speech')));
+app.use('/audio', express.static(path.join(__dirname, '../text-to-speech')));
 
 // Middleware tự động nhận diện vùng miền từ Header 'x-region' hoặc query 'region'
 app.use((req, res, next) => {

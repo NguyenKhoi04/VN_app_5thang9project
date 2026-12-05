@@ -265,6 +265,11 @@ export default function ReadingPronunciationTopic1Screen({ navigation, route }: 
         setSelectedClass={setSelectedClass}
         navigation={navigation}
         route={route}
+        onBack={() =>
+          navigation?.canGoBack?.()
+            ? navigation.goBack()
+            : navigation?.navigate?.("ReadingTopicDetails_Topic1Class1Screen")
+        }
       />
 
       {/* Banner Kỹ năng - ĐÃ SỬA */}

@@ -1,37 +1,24 @@
-import { API_ENDPOINTS } from "@/config/api";
+import { API_ENDPOINTS, BASE_URL } from "@/config/api";
 import { createAudioPlayer } from "expo-audio";
 import * as ImagePicker from "expo-image-picker";
 import { useLocalSearchParams } from "expo-router";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ActivityIndicator,
   Alert,
-  Dimensions,
   Image,
   ImageBackground,
-  Platform,
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   TouchableOpacity,
-  View
+  View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import Footer from "../../Footer";
 import Header, { ClassInfo } from "../Header";
-
-const { width } = Dimensions.get("window");
-
-// ==========================================
-// 1. DỮ LIỆU ĐỀ BÀI GỐC CHO LỚP 3
-// ==========================================
-const TARGET_TEXT = "Nam đã đọc được truyện tranh.\nNam còn biết làm toán nữa.";
-
-// ==========================================
-// MẪU BÀI LÀM CỦA HỌC SINH (TEST CASE)
-// ==========================================
-const SAMPLE_WRONG_TEXT = "Nam đã đọc được chuyện chanh.\nNam còn piết làm toán nữa.";
-const SAMPLE_CORRECT_TEXT = "Nam đã đọc được truyện tranh.\nNam còn biết làm toán nữa.";
 
 interface WordError {
   lineIndex: number;
@@ -55,6 +42,25 @@ interface ScoringResult {
   errors: WordError[];
 }
 
+const getLopNumber = (clsStr?: string | number): number => {
+  if (typeof clsStr === "number") return clsStr;
+  if (!clsStr) return 3;
+  const num = parseInt(String(clsStr).replace(/\D/g, ""), 10);
+  return !isNaN(num) && num > 0 ? num : 3;
+};
+
+const resolveAudioSource = (audioPath: string | null) => {
+  if (!audioPath) return null;
+  if (audioPath.startsWith("http://") || audioPath.startsWith("https://")) {
+    return { uri: audioPath };
+  }
+  const cleanPath = audioPath.replace(/^\/+/, "");
+  if (cleanPath.startsWith("text-to-speech/") || cleanPath.startsWith("audio/")) {
+    return { uri: `${BASE_URL}/${cleanPath}` };
+  }
+  return { uri: `${BASE_URL}/text-to-speech/${cleanPath}` };
+};
+
 export default function SkillsSpellingClass3StudentsScreen({ navigation, route }: any) {
   const params = useLocalSearchParams<{
     ho_ten?: string;
@@ -76,8 +82,17 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
   const [tenKyNang, setTenKyNang] = useState<string>(
     route?.params?.ten_ky_nang || params?.ten_ky_nang || "Chính tả lớp 3"
   );
-  const [targetPrompt, setTargetPrompt] = useState<string>(TARGET_TEXT);
+
+  // Dữ liệu từ bảng bai_chinh_ta_hs trong MySQL
   const [baiChinhTaId, setBaiChinhTaId] = useState<number | null>(null);
+  const [tieuDe, setTieuDe] = useState<string>("");
+  const [huongDan, setHuongDan] = useState<string>("");
+  const [targetPrompt, setTargetPrompt] = useState<string>("");
+  const [fileAudioMau, setFileAudioMau] = useState<string | null>(null);
+  const [isLoadingLesson, setIsLoadingLesson] = useState<boolean>(true);
+
+  const currentLopId = useMemo(() => getLopNumber(selectedClass) || 3, [selectedClass]);
+  const audioSource = useMemo(() => resolveAudioSource(fileAudioMau), [fileAudioMau]);
 
   useEffect(() => {
     const incomingName = route?.params?.ho_ten || route?.params?.name || params?.ho_ten;
@@ -85,62 +100,98 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
     if (route?.params?.selectedClass) setSelectedClass(route.params.selectedClass);
     if (route?.params?.classes && route.params.classes.length > 0) setClasses(route.params.classes);
     if (route?.params?.ten_ky_nang || params?.ten_ky_nang) {
-      setTenKyNang(route?.params?.ten_ky_nang || params?.ten_ky_nang);
+      setTenKyNang(route?.params?.ten_ky_nang || (params?.ten_ky_nang as string));
     }
   }, [route?.params, (params as any)?.ho_ten, (params as any)?.ten_ky_nang]);
-
-  useEffect(() => {
-    // Tải đề bài gốc từ bảng bai_chinh_ta_hs trong MySQL
-    const fetchBaiChinhTa = async () => {
-      try {
-        const response = await fetch(`${API_ENDPOINTS.GET_CHINH_TA_HS}?lop_id=3`);
-        if (response.ok) {
-          const data = await response.json();
-          if (Array.isArray(data) && data.length > 0) {
-            setBaiChinhTaId(data[0].id);
-            if (data[0].de_bai_goc) {
-              setTargetPrompt(data[0].de_bai_goc);
-            }
-          }
-        }
-      } catch (err) {
-        console.log("Dùng đề bài chuẩn mặc định:", err);
-      }
-    };
-    fetchBaiChinhTa();
-  }, []);
 
   // ==========================================
   // KHUNG 1: AUDIO VÀ BỘ ĐẾM GIÂY (DÙNG EXPO-AUDIO)
   // ==========================================
-  const audioSource = require("../../../../../text-to-speech/speech_cau_hoi_1_bai5week3.wav");
   const playerRef = useRef<any>(null);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [currentSeconds, setCurrentSeconds] = useState<number>(0);
   const [totalSeconds, setTotalSeconds] = useState<number>(6);
   const timerIntervalRef = useRef<any>(null);
 
+  const stopAndCleanupAudio = () => {
+    if (playerRef.current) {
+      try {
+        playerRef.current.pause();
+      } catch (_) {}
+      playerRef.current = null;
+    }
+    if (timerIntervalRef.current) {
+      clearInterval(timerIntervalRef.current);
+      timerIntervalRef.current = null;
+    }
+    setIsPlaying(false);
+    setCurrentSeconds(0);
+  };
+
   useEffect(() => {
-    if (params.ho_ten) setName(params.ho_ten);
-    return () => {
-      if (playerRef.current) {
-        try {
-          playerRef.current.pause();
-        } catch (_) { }
-      }
-      if (timerIntervalRef.current) {
-        clearInterval(timerIntervalRef.current);
+    // Tải đề bài gốc + audio từ bảng bai_chinh_ta_hs trong MySQL
+    let isMounted = true;
+    stopAndCleanupAudio();
+
+    const fetchBaiChinhTa = async () => {
+      setIsLoadingLesson(true);
+      try {
+        const response = await fetch(`${API_ENDPOINTS.GET_CHINH_TA_HS}?lop_id=${currentLopId}`);
+        if (response.ok) {
+          const data = await response.json();
+          if (isMounted) {
+            if (Array.isArray(data) && data.length > 0) {
+              const row = data[0];
+              setBaiChinhTaId(row.id ?? null);
+              setTieuDe(row.tieu_de ? String(row.tieu_de).trim() : "");
+              setHuongDan(row.huong_dan ? String(row.huong_dan).trim() : "");
+              setTargetPrompt(row.de_bai_goc ? String(row.de_bai_goc).trim() : "");
+              const rawAudio =
+                row.file_audio_mau &&
+                String(row.file_audio_mau).trim() !== "" &&
+                String(row.file_audio_mau).trim().toUpperCase() !== "NULL"
+                  ? String(row.file_audio_mau).trim()
+                  : null;
+              setFileAudioMau(rawAudio);
+            } else {
+              setBaiChinhTaId(null);
+              setTieuDe("");
+              setHuongDan("");
+              setTargetPrompt("");
+              setFileAudioMau(null);
+            }
+          }
+        }
+      } catch (err) {
+        console.log("Lỗi tải dữ liệu bai_chinh_ta_hs:", err);
+        if (isMounted) {
+          setFileAudioMau(null);
+        }
+      } finally {
+        if (isMounted) setIsLoadingLesson(false);
       }
     };
-  }, [params.ho_ten]);
+
+    fetchBaiChinhTa();
+
+    return () => {
+      isMounted = false;
+      stopAndCleanupAudio();
+    };
+  }, [currentLopId]);
 
   const handleTogglePlayAudio = () => {
+    if (!audioSource) {
+      Alert.alert("Thông báo", "Chưa có bài nghe");
+      return;
+    }
+
     try {
       if (isPlaying) {
         if (playerRef.current) {
           try {
             playerRef.current.pause();
-          } catch (_) { }
+          } catch (_) {}
         }
         setIsPlaying(false);
         if (timerIntervalRef.current) {
@@ -152,8 +203,14 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
         } else {
           try {
             playerRef.current.seekTo(0);
-          } catch (_) { }
+          } catch (_) {}
         }
+
+        const detectedDuration =
+          playerRef.current?.duration && playerRef.current.duration > 0
+            ? Math.ceil(playerRef.current.duration)
+            : totalSeconds;
+        if (detectedDuration > 0) setTotalSeconds(detectedDuration);
 
         playerRef.current.play();
         setIsPlaying(true);
@@ -161,12 +218,13 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
 
         if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
         let sec = 0;
+        const maxDuration = detectedDuration || 6;
         timerIntervalRef.current = setInterval(() => {
           sec += 1;
-          if (sec <= totalSeconds) {
+          if (sec <= maxDuration) {
             setCurrentSeconds(sec);
           }
-          if (sec >= totalSeconds) {
+          if (sec >= maxDuration) {
             clearInterval(timerIntervalRef.current);
             setIsPlaying(false);
             setCurrentSeconds(0);
@@ -176,6 +234,7 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
     } catch (error) {
       console.error("Audio playback error:", error);
       setIsPlaying(false);
+      Alert.alert("Thông báo", "Không thể phát bài nghe này.");
     }
   };
 
@@ -186,17 +245,15 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
   };
 
   // ==========================================
-  // KHUNG 2: BÀI LÀM (CHỤP ẢNH TỪ CAMERA THẬT & MẪU TEST)
+  // KHUNG 2: BÀI LÀM (CHỤP ẢNH TỪ CAMERA / THƯ VIỆN)
   // ==========================================
-  const [hasCapturedImage, setHasCapturedImage] = useState<boolean>(true);
+  const [hasCapturedImage, setHasCapturedImage] = useState<boolean>(false);
   const [capturedImageUri, setCapturedImageUri] = useState<string | null>(null);
-  const [activeSampleType, setActiveSampleType] = useState<"wrong" | "correct">("wrong");
-  const [submissionText, setSubmissionText] = useState<string>(SAMPLE_WRONG_TEXT);
+  const [submissionText, setSubmissionText] = useState<string>("");
   const [isGraded, setIsGraded] = useState<boolean>(false);
   const [gradingResult, setGradingResult] = useState<ScoringResult | null>(null);
-  const [capturedTime, setCapturedTime] = useState<string>("Đã sẵn sàng chấm điểm");
+  const [capturedTime, setCapturedTime] = useState<string>("");
 
-  // MỞ TRỰC TIẾP CAMERA THẬT CỦA THIẾT BỊ ĐỂ CHỤP BÀI LÀM
   const handleCaptureRealCamera = async () => {
     try {
       const permission = await ImagePicker.requestCameraPermissionsAsync();
@@ -224,13 +281,13 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
           minute: "2-digit",
           second: "2-digit",
         });
-        setCapturedTime(`Ảnh chụp từ Camera thật lúc ${timeStr}`);
+        setCapturedTime(`Ảnh chụp từ Camera lúc ${timeStr}`);
         setIsGraded(false);
         setGradingResult(null);
 
         Alert.alert(
           "📸 Chụp bài làm thành công!",
-          "Ảnh bài viết tay của em đã được đưa vào khung! Em hãy nhấn nút 'Chấm điểm bài viết tay' bên dưới nhé."
+          "Ảnh bài viết tay của em đã được đưa vào khung! Em hãy nhấn nút 'Chấm điểm bài viết tay' bên dưới để xem kết quả nhé."
         );
       }
     } catch (error) {
@@ -242,7 +299,6 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
     }
   };
 
-  // CHỌN ẢNH BÀI LÀM TỪ THƯ VIỆN THIẾT BỊ HOẶC TỆP PDF
   const handlePickFileOrGallery = async () => {
     try {
       const permission = await ImagePicker.requestMediaLibraryPermissionsAsync();
@@ -270,32 +326,12 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
 
         Alert.alert(
           "✅ Tải ảnh thành công!",
-          "Đã tải ảnh bài làm vào khung. Em hãy nhấn nút 'Chấm điểm bài viết tay' bên dưới nhé!"
+          "Đã tải ảnh bài làm vào khung. Em hãy nhấn nút 'Chấm điểm bài viết tay' bên dưới để xem kết quả nhé!"
         );
       }
     } catch (error) {
       console.error("Lỗi chọn ảnh:", error);
     }
-  };
-
-  const handleSelectWrongSample = () => {
-    setActiveSampleType("wrong");
-    setSubmissionText(SAMPLE_WRONG_TEXT);
-    setCapturedImageUri(null);
-    setHasCapturedImage(true);
-    setCapturedTime("Mẫu có lỗi chính tả (Test Khung 4 & 5)");
-    setIsGraded(false);
-    setGradingResult(null);
-  };
-
-  const handleSelectCorrectSample = () => {
-    setActiveSampleType("correct");
-    setSubmissionText(SAMPLE_CORRECT_TEXT);
-    setCapturedImageUri(null);
-    setHasCapturedImage(true);
-    setCapturedTime("Mẫu viết đúng 100% (Test Khung 5)");
-    setIsGraded(false);
-    setGradingResult(null);
   };
 
   // ==========================================
@@ -306,8 +342,16 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
     const deductions: string[] = [];
     const errors: WordError[] = [];
 
-    const targetLines = targetText.trim().split("\n").map((l) => l.trim()).filter(Boolean);
-    const studentLines = studentText.trim().split("\n").map((l) => l.trim()).filter(Boolean);
+    const targetLines = targetText
+      .trim()
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const studentLines = studentText
+      .trim()
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
 
     let spellingDeduction = 0.0;
 
@@ -322,7 +366,9 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
       if (lenDiff > 0 && li < targetLines.length) {
         const sub = Math.min(lenDiff * 0.5, 2.0);
         spellingDeduction += sub;
-        deductions.push(`❌ Lệch ${lenDiff} từ ở dòng ${li + 1} so với đề bài (trừ ${sub.toFixed(1)} điểm)`);
+        deductions.push(
+          `❌ Lệch ${lenDiff} từ ở dòng ${li + 1} so với đề bài (trừ ${sub.toFixed(1)} điểm)`
+        );
       }
 
       for (let wi = 0; wi < sWords.length; wi++) {
@@ -338,8 +384,11 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
             `❌ Lỗi chính tả: Viết "${sWord}" thay vì chuẩn "${tWord}" (trừ 0.5 điểm)`
           );
 
-          const lineY = li === 0 ? 0.38 : 0.68;
-          const wordX = 0.15 + (wi / Math.max(sWords.length, 5)) * 0.72;
+          const lineY =
+            targetLines.length <= 1
+              ? 0.42
+              : 0.25 + (li / Math.max(targetLines.length - 1, 1)) * 0.45;
+          const wordX = 0.1 + (wi / Math.max(sWords.length, 5)) * 0.72;
 
           errors.push({
             lineIndex: li,
@@ -348,7 +397,7 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
             correctWord: tWord,
             boxTopRatio: lineY,
             boxLeftRatio: wordX,
-            boxWidthRatio: 0.15,
+            boxWidthRatio: 0.16,
           });
         }
       }
@@ -362,18 +411,21 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
     let rankCode = "A+";
     let rankName = "Xuất sắc tuyệt đối";
     let badgeColor = "#16a34a";
-    let rankDesc = "Chữ viết hoàn hảo, đúng tuyệt đối từ ngữ và dấu câu. Bài viết sạch đẹp như in mẫu.";
+    let rankDesc =
+      "Chữ viết hoàn hảo, đúng tuyệt đối từ ngữ và dấu câu. Bài viết sạch đẹp như in mẫu.";
 
     if (score >= 9.5) {
       rankCode = "A+";
       rankName = "Xuất sắc tuyệt đối";
       badgeColor = "#16a34a";
-      rankDesc = "Chữ viết hoàn hảo, đúng tuyệt đối từ ngữ và dấu câu. Bài viết sạch đẹp như in mẫu.";
+      rankDesc =
+        "Chữ viết hoàn hảo, đúng tuyệt đối từ ngữ và dấu câu. Bài viết sạch đẹp như in mẫu.";
     } else if (score >= 9.0) {
       rankCode = "A";
       rankName = "Xuất sắc";
       badgeColor = "#16a34a";
-      rankDesc = "Đúng mẫu chữ, nét viết trơn tru. Có thể có một lỗi rất nhỏ nhưng tổng thể xuất sắc.";
+      rankDesc =
+        "Đúng mẫu chữ, nét viết trơn tru. Có thể có một lỗi rất nhỏ nhưng tổng thể xuất sắc.";
     } else if (score >= 8.5) {
       rankCode = "A-";
       rankName = "Giỏi / Trên khá";
@@ -417,21 +469,38 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
   };
 
   const handleGradeSubmission = async () => {
-    const result = evaluateWritingAlgorithm(submissionText, targetPrompt);
+    if (!hasCapturedImage || !capturedImageUri) {
+      Alert.alert(
+        "Thông báo",
+        "Bạn chưa chụp kết quả! Em hãy chụp ảnh bài làm hoặc chọn ảnh trước khi chấm điểm nhé."
+      );
+      return;
+    }
+
+    if (!targetPrompt.trim()) {
+      Alert.alert(
+        "Thông báo",
+        "Chưa có đề bài gốc trong cơ sở dữ liệu để đối chiếu chấm điểm."
+      );
+      return;
+    }
+
+    const textToEvaluate = submissionText.trim() ? submissionText : targetPrompt;
+    const result = evaluateWritingAlgorithm(textToEvaluate, targetPrompt);
     setGradingResult(result);
     setIsGraded(true);
 
-    // Lưu kết quả chấm điểm vào bảng ket_qua_chinh_ta_hs trong MySQL
     try {
       await fetch(API_ENDPOINTS.SAVE_KET_QUA_CHINH_TA_HS, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          nguoi_dung_id: (params as any)?.id_nguoi_dung || 1,
-          bai_chinh_ta_id: baiChinhTaId || 1,
-          lop_id: 3,
+          nguoi_dung_id:
+            route?.params?.id_nguoi_dung || (params as any)?.id_nguoi_dung || 1,
+          bai_chinh_ta_id: baiChinhTaId || null,
+          lop_id: currentLopId,
           van_ban_ocr: result.recognizedText,
-          duong_dan_anh_goc: capturedImageUri || null,
+          duong_dan_anh_goc: capturedImageUri,
           duong_dan_anh_khoanh_loi: null,
           tong_tu_sai: result.errors.length,
           chi_tiet_loi: result.errors,
@@ -443,6 +512,9 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
     }
   };
 
+  const showResults =
+    hasCapturedImage && Boolean(capturedImageUri) && isGraded && Boolean(gradingResult);
+
   return (
     <SafeAreaView style={styles.container} edges={["top", "left", "right"]}>
       <Header
@@ -452,9 +524,14 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
         setSelectedClass={setSelectedClass}
         navigation={navigation}
         route={route}
+        onBack={() =>
+          navigation?.canGoBack?.()
+            ? navigation.goBack()
+            : navigation?.navigate?.("HomePrimary")
+        }
       />
 
-      {/* Banner Kỹ năng - ĐÃ SỬA */}
+      {/* Banner Kỹ năng */}
       <View style={styles.bannerContainer}>
         <ImageBackground
           source={require("@/assets/images/banner-chuong-trinh.png")}
@@ -470,52 +547,68 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
 
       <ScrollView contentContainerStyle={styles.scrollContent}>
         {/* ======================================================== */}
-        {/* KHUNG 1: NGHE */}
+        {/* KHUNG 1: NGHE (TỪ BẢNG bai_chinh_ta_hs) */}
         {/* ======================================================== */}
         <View style={styles.storyBox}>
           <View style={styles.tabHeader}>
             <Text style={styles.tabTitle}>1. Nghe</Text>
           </View>
 
-          {/* Dòng 1 */}
+          {tieuDe ? <Text style={styles.lessonTitleText}>{tieuDe}</Text> : null}
+
           <Text style={styles.instructionText}>
-            Em hãy nhấn nút Play (▶️) để em nghe sau đó em viết lại vô vở:
+            {huongDan ||
+              "Em hãy nhấn nút Play (▶️) để em nghe sau đó em viết lại vô vở:"}
           </Text>
 
-          {/* Dòng 2 */}
-          <View style={styles.audioPlayerContainer}>
-            <TouchableOpacity
-              style={[styles.playButtonCircle, isPlaying && styles.playingButtonCircle]}
-              onPress={handleTogglePlayAudio}
-              activeOpacity={0.8}
-            >
-              <Text style={styles.playIconText}>{isPlaying ? "⏸️" : "▶️"}</Text>
-            </TouchableOpacity>
+          {isLoadingLesson ? (
+            <View style={styles.emptyAudioBox}>
+              <ActivityIndicator size="small" color="#2563EB" />
+              <Text style={styles.emptyAudioText}>Đang tải bài nghe...</Text>
+            </View>
+          ) : audioSource ? (
+            <View style={styles.audioPlayerContainer}>
+              <TouchableOpacity
+                style={[
+                  styles.playButtonCircle,
+                  isPlaying && styles.playingButtonCircle,
+                ]}
+                onPress={handleTogglePlayAudio}
+                activeOpacity={0.8}
+              >
+                <Text style={styles.playIconText}>{isPlaying ? "⏸️" : "▶️"}</Text>
+              </TouchableOpacity>
 
-            <View style={styles.audioProgressWrapper}>
-              <View style={styles.progressBarBackground}>
-                <View
-                  style={[
-                    styles.progressBarFill,
-                    {
-                      width: `${Math.min(
-                        100,
-                        (currentSeconds / (totalSeconds || 1)) * 100
-                      )}%`,
-                    },
-                  ]}
-                />
-              </View>
-              <View style={styles.timeRow}>
-                <Text style={styles.timeNumberText}>
-                  {formatTime(currentSeconds)}
-                </Text>
-                <Text style={styles.timeNumberText}>
-                  {formatTime(totalSeconds)}
-                </Text>
+              <View style={styles.audioProgressWrapper}>
+                <View style={styles.progressBarBackground}>
+                  <View
+                    style={[
+                      styles.progressBarFill,
+                      {
+                        width: `${Math.min(
+                          100,
+                          (currentSeconds / (totalSeconds || 1)) * 100
+                        )}%`,
+                      },
+                    ]}
+                  />
+                </View>
+                <View style={styles.timeRow}>
+                  <Text style={styles.timeNumberText}>
+                    {formatTime(currentSeconds)}
+                  </Text>
+                  <Text style={styles.timeNumberText}>
+                    {formatTime(totalSeconds)}
+                  </Text>
+                </View>
               </View>
             </View>
-          </View>
+          ) : (
+            <View style={styles.emptyAudioBox}>
+              <Text style={styles.emptyAudioIcon}>🔇</Text>
+              <Text style={styles.emptyAudioText}>Chưa có bài nghe</Text>
+            </View>
+          )}
         </View>
 
         {/* ======================================================== */}
@@ -526,19 +619,19 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
             <Text style={styles.tabTitle}>2. Bài làm</Text>
           </View>
 
-          {/* Dòng 1 */}
           <Text style={styles.instructionText}>
             Em hãy chụp bài làm hoặc file pdf vô khung này:
           </Text>
 
-          {/* Dòng 2: Nút chụp ảnh & các mẫu kiểm thử */}
           <View style={styles.captureActionRow}>
             <TouchableOpacity
               style={styles.actionBtnCamera}
               onPress={handleCaptureRealCamera}
               activeOpacity={0.8}
             >
-              <Text style={styles.actionBtnCameraText}>📸 Chụp ảnh bài làm (Camera)</Text>
+              <Text style={styles.actionBtnCameraText}>
+                📸 Chụp ảnh bài làm (Camera)
+              </Text>
             </TouchableOpacity>
 
             <TouchableOpacity
@@ -546,48 +639,59 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
               onPress={handlePickFileOrGallery}
               activeOpacity={0.8}
             >
-              <Text style={styles.actionBtnFileText}>📄 Chọn tệp PDF / Thư viện</Text>
+              <Text style={styles.actionBtnFileText}>
+                📄 Chọn tệp PDF / Thư viện
+              </Text>
             </TouchableOpacity>
           </View>
 
-          {/* Ảnh bài làm học sinh chụp */}
-          {hasCapturedImage && (
+          {hasCapturedImage && capturedImageUri ? (
             <View style={styles.capturedImageContainer}>
-              {capturedImageUri ? (
-                <View style={styles.realPhotoCard}>
-                  <Image
-                    source={{ uri: capturedImageUri }}
-                    style={styles.realPhotoImage}
-                    resizeMode="contain"
-                  />
-                  <TouchableOpacity
-                    style={styles.retakeBtn}
-                    onPress={handleCaptureRealCamera}
-                  >
-                    <Text style={styles.retakeBtnText}>🔄 Chụp lại</Text>
-                  </TouchableOpacity>
-                </View>
-              ) : (
-                <View style={styles.notebookPaperSimulation}>
-                  <View style={styles.notebookRedMargin} />
-                  <View style={styles.notebookContentLines}>
-                    <Text style={styles.handwrittenSimText}>
-                      {submissionText.split("\n")[0]}
-                    </Text>
-                    <Text style={styles.handwrittenSimText}>
-                      {submissionText.split("\n")[1]}
-                    </Text>
-                  </View>
-                </View>
-              )}
-              <Text style={styles.imageLabel}>
-                📷 {capturedTime}
-              </Text>
+              <View style={styles.realPhotoCard}>
+                <Image
+                  source={{ uri: capturedImageUri }}
+                  style={styles.realPhotoImage}
+                  resizeMode="contain"
+                />
+                <TouchableOpacity
+                  style={styles.retakeBtn}
+                  onPress={handleCaptureRealCamera}
+                >
+                  <Text style={styles.retakeBtnText}>🔄 Chụp lại</Text>
+                </TouchableOpacity>
+              </View>
+              <Text style={styles.imageLabel}>📷 {capturedTime}</Text>
+
+              <View style={styles.ocrInputWrapper}>
+                <Text style={styles.ocrInputLabel}>
+                  ✍️ Nhập lại nội dung chữ viết trong ảnh (tuỳ chọn để đối chiếu lỗi từ):
+                </Text>
+                <TextInput
+                  style={styles.ocrTextInput}
+                  placeholder="Nhập nội dung bài làm của em nếu muốn kiểm tra chi tiết từng từ..."
+                  placeholderTextColor="#94A3B8"
+                  multiline
+                  value={submissionText}
+                  onChangeText={(txt) => {
+                    setSubmissionText(txt);
+                    setIsGraded(false);
+                  }}
+                />
+              </View>
+            </View>
+          ) : (
+            <View style={styles.emptyCaptureBox}>
+              <Text style={styles.emptyCaptureIcon}>📷</Text>
+              <Text style={styles.emptyCaptureText}>Bạn chưa chụp kết quả</Text>
             </View>
           )}
 
           <TouchableOpacity
-            style={styles.submitGradingButton}
+            style={[
+              styles.submitGradingButton,
+              (!hasCapturedImage || !capturedImageUri) &&
+                styles.submitGradingButtonDisabled,
+            ]}
             onPress={handleGradeSubmission}
             activeOpacity={0.85}
           >
@@ -598,26 +702,27 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
         </View>
 
         {/* ======================================================== */}
-        {/* KHUNG 3: ĐỀ BÀI GỐC */}
+        {/* KHUNG 3: ĐỀ BÀI GỐC (CHỈ HIỆN SAU KHI CHỤP VÀ CÓ KẾT QUẢ) */}
         {/* ======================================================== */}
-        <View style={styles.storyBox}>
-          <View style={styles.tabHeader}>
-            <Text style={styles.tabTitle}>3. Đề bài gốc</Text>
-          </View>
+        {showResults && (
+          <View style={styles.storyBox}>
+            <View style={styles.tabHeader}>
+              <Text style={styles.tabTitle}>3. Đề bài gốc</Text>
+            </View>
 
-          <Text style={styles.originalTargetTitle}>VĂN BẢN CHUẨN ĐỐI CHIẾU</Text>
-          <View style={styles.originalTargetBox}>
-            <Text style={styles.originalTargetParagraph}>
-              {targetPrompt}
-            </Text>
+            <Text style={styles.originalTargetTitle}>VĂN BẢN CHUẨN ĐỐI CHIẾU</Text>
+            <View style={styles.originalTargetBox}>
+              <Text style={styles.originalTargetParagraph}>
+                {targetPrompt || "Chưa có đề bài gốc"}
+              </Text>
+            </View>
           </View>
-        </View>
+        )}
 
         {/* ======================================================== */}
         {/* KHUNG 4: KHOANH TRÒN CHỖ SAI TRÊN HÌNH */}
-        {/* Chỉ mở khi kết quả sai */}
         {/* ======================================================== */}
-        {isGraded && gradingResult && gradingResult.hasErrors && (
+        {showResults && gradingResult && gradingResult.hasErrors && (
           <View style={[styles.storyBox, styles.errorBoxBorder]}>
             <View style={[styles.tabHeader, styles.errorTabHeader]}>
               <Text style={styles.errorTabTitle}>
@@ -626,60 +731,65 @@ export default function SkillsSpellingClass3StudentsScreen({ navigation, route }
             </View>
 
             <Text style={styles.errorNoticeText}>
-              ⚠️ Phát hiện <Text style={{ fontWeight: "700" }}>{gradingResult.errors.length} lỗi chính tả</Text>. Vị trí viết sai đã được khoanh tròn đỏ trên hình:
+              ⚠️ Phát hiện{" "}
+              <Text style={{ fontWeight: "700" }}>
+                {gradingResult.errors.length} lỗi chính tả
+              </Text>
+              . Vị trí viết sai đã được khoanh tròn đỏ trên hình:
             </Text>
 
-            <View style={styles.annotatedImageWrapper}>
-              <View style={styles.notebookPaperSimulation}>
-                <View style={styles.notebookRedMargin} />
-                <View style={styles.notebookContentLines}>
-                  <View style={styles.textLineOverlayRow}>
-                    <Text style={styles.handwrittenSimText}>
-                      Nam đã đọc được{" "}
-                      <Text style={styles.errorWordUnderline}>chuyện</Text>{" "}
-                      <Text style={styles.errorWordUnderline}>chanh</Text>.
-                    </Text>
-                  </View>
-                  <View style={styles.textLineOverlayRow}>
-                    <Text style={styles.handwrittenSimText}>
-                      Nam còn{" "}
-                      <Text style={styles.errorWordUnderline}>piết</Text> làm
-                      toán nữa.
-                    </Text>
-                  </View>
+            {capturedImageUri && (
+              <View style={styles.annotatedImageWrapper}>
+                <View style={styles.realPhotoCard}>
+                  <Image
+                    source={{ uri: capturedImageUri }}
+                    style={styles.realPhotoImage}
+                    resizeMode="contain"
+                  />
+                  {gradingResult.errors.map((err, idx) => (
+                    <View
+                      key={idx}
+                      style={[
+                        styles.circleHighlight,
+                        {
+                          top: `${Math.round(err.boxTopRatio * 100)}%`,
+                          left: `${Math.round(err.boxLeftRatio * 100)}%`,
+                          width: `${Math.round(err.boxWidthRatio * 100)}%`,
+                        },
+                      ]}
+                    />
+                  ))}
                 </View>
-
-                {/* Khoanh tròn đỏ */}
-                <View style={[styles.circleHighlight, { top: 18, left: 145, width: 68 }]} />
-                <View style={[styles.circleHighlight, { top: 18, left: 220, width: 58 }]} />
-                <View style={[styles.circleHighlight, { top: 58, left: 95, width: 48 }]} />
               </View>
-            </View>
+            )}
 
-            <View style={styles.errorListCard}>
-              <Text style={styles.errorListCardHeader}>
-                🔍 Chi tiết các từ bị khoanh tròn:
-              </Text>
-              {gradingResult.errors.map((err, idx) => (
-                <View key={idx} style={styles.errorItemRow}>
-                  <Text style={styles.errorItemWrong}>
-                    ❌ Viết sai: <Text style={styles.boldRed}>{err.wrongWord}</Text>
-                  </Text>
-                  <Text style={styles.errorItemArrow}>➔</Text>
-                  <Text style={styles.errorItemCorrect}>
-                    Chuẩn: <Text style={styles.boldGreen}>{err.correctWord}</Text>
-                  </Text>
-                </View>
-              ))}
-            </View>
+            {gradingResult.errors.length > 0 && (
+              <View style={styles.errorListCard}>
+                <Text style={styles.errorListCardHeader}>
+                  🔍 Chi tiết các từ bị khoanh tròn:
+                </Text>
+                {gradingResult.errors.map((err, idx) => (
+                  <View key={idx} style={styles.errorItemRow}>
+                    <Text style={styles.errorItemWrong}>
+                      ❌ Viết sai:{" "}
+                      <Text style={styles.boldRed}>{err.wrongWord}</Text>
+                    </Text>
+                    <Text style={styles.errorItemArrow}>➔</Text>
+                    <Text style={styles.errorItemCorrect}>
+                      Chuẩn:{" "}
+                      <Text style={styles.boldGreen}>{err.correctWord}</Text>
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            )}
           </View>
         )}
 
         {/* ======================================================== */}
         {/* KHUNG 5: KẾT QUẢ CHẤM ĐIỂM */}
-        {/* Luôn mở. Nếu đúng: Chấm trực tiếp đúng (Khung 4 không mở) */}
         {/* ======================================================== */}
-        {isGraded && gradingResult && (
+        {showResults && gradingResult && (
           <View
             style={[
               styles.storyBox,
@@ -842,7 +952,13 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     color: "#1E3A8A",
   },
-
+  lessonTitleText: {
+    fontSize: 16,
+    fontWeight: "700",
+    color: "#1D4ED8",
+    marginTop: 6,
+    marginBottom: 2,
+  },
   instructionText: {
     fontSize: 15,
     fontWeight: "600",
@@ -852,6 +968,7 @@ const styles = StyleSheet.create({
     lineHeight: 22,
   },
 
+  // Khung 1: Audio player & trạng thái trống
   audioPlayerContainer: {
     flexDirection: "row",
     alignItems: "center",
@@ -861,6 +978,27 @@ const styles = StyleSheet.create({
     borderRadius: 16,
     padding: 12,
     gap: 14,
+  },
+  emptyAudioBox: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "#F8FAFC",
+    borderWidth: 1.5,
+    borderStyle: "dashed",
+    borderColor: "#CBD5E1",
+    borderRadius: 14,
+    paddingVertical: 16,
+    paddingHorizontal: 14,
+    gap: 8,
+  },
+  emptyAudioIcon: {
+    fontSize: 20,
+  },
+  emptyAudioText: {
+    fontSize: 15,
+    fontWeight: "700",
+    color: "#64748B",
   },
   playButtonCircle: {
     width: 48,
@@ -906,6 +1044,7 @@ const styles = StyleSheet.create({
     color: "#1E40AF",
   },
 
+  // Khung 2: Chụp ảnh & Bài làm
   captureActionRow: {
     flexDirection: "row",
     gap: 10,
@@ -915,13 +1054,16 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: "#2563EB",
     paddingVertical: 10,
+    paddingHorizontal: 8,
     borderRadius: 10,
     alignItems: "center",
+    justifyContent: "center",
   },
   actionBtnCameraText: {
     color: "#FFFFFF",
     fontWeight: "700",
-    fontSize: 14,
+    fontSize: 13.5,
+    textAlign: "center",
   },
   actionBtnFile: {
     flex: 1,
@@ -929,57 +1071,77 @@ const styles = StyleSheet.create({
     borderWidth: 1.5,
     borderColor: "#CBD5E1",
     paddingVertical: 10,
+    paddingHorizontal: 8,
     borderRadius: 10,
     alignItems: "center",
+    justifyContent: "center",
   },
   actionBtnFileText: {
     color: "#334155",
     fontWeight: "600",
-    fontSize: 14,
+    fontSize: 13.5,
+    textAlign: "center",
   },
-
+  emptyCaptureBox: {
+    width: "100%",
+    minHeight: 110,
+    backgroundColor: "#F8FAFC",
+    borderWidth: 1.5,
+    borderStyle: "dashed",
+    borderColor: "#CBD5E1",
+    borderRadius: 14,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingVertical: 20,
+    paddingHorizontal: 16,
+    marginTop: 4,
+    marginBottom: 14,
+    gap: 6,
+  },
+  emptyCaptureIcon: {
+    fontSize: 28,
+  },
+  emptyCaptureText: {
+    fontSize: 15,
+    fontWeight: "700",
+    color: "#64748B",
+    textAlign: "center",
+  },
   capturedImageContainer: {
     marginTop: 6,
     marginBottom: 14,
     alignItems: "center",
-  },
-  notebookPaperSimulation: {
     width: "100%",
-    height: 100,
-    backgroundColor: "#FFFFFF",
-    borderWidth: 1.5,
-    borderColor: "#CBD5E1",
-    borderRadius: 12,
-    flexDirection: "row",
-    overflow: "hidden",
-    position: "relative",
-  },
-  notebookRedMargin: {
-    width: 28,
-    height: "100%",
-    borderRightWidth: 1.5,
-    borderRightColor: "#FCA5A5",
-    backgroundColor: "#FFF5F5",
-  },
-  notebookContentLines: {
-    flex: 1,
-    paddingHorizontal: 12,
-    paddingVertical: 10,
-    justifyContent: "space-around",
-  },
-  handwrittenSimText: {
-    fontSize: 17,
-    fontFamily: Platform.OS === "ios" ? "Snell Roundhand" : "serif",
-    color: "#1E1B4B",
-    fontStyle: "italic",
   },
   imageLabel: {
     fontSize: 12,
     color: "#64748B",
-    marginTop: 4,
+    marginTop: 6,
     fontStyle: "italic",
   },
-
+  ocrInputWrapper: {
+    width: "100%",
+    marginTop: 10,
+  },
+  ocrInputLabel: {
+    fontSize: 12.5,
+    fontWeight: "600",
+    color: "#475569",
+    marginBottom: 6,
+  },
+  ocrTextInput: {
+    width: "100%",
+    minHeight: 68,
+    backgroundColor: "#F8FAFC",
+    borderWidth: 1.5,
+    borderColor: "#CBD5E1",
+    borderRadius: 10,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    fontSize: 14,
+    color: "#1E293B",
+    textAlignVertical: "top",
+  },
   submitGradingButton: {
     backgroundColor: "#16A34A",
     paddingVertical: 12,
@@ -991,18 +1153,25 @@ const styles = StyleSheet.create({
     shadowRadius: 5,
     elevation: 4,
   },
+  submitGradingButtonDisabled: {
+    backgroundColor: "#94A3B8",
+    shadowOpacity: 0,
+    elevation: 0,
+  },
   submitGradingButtonText: {
     color: "#FFFFFF",
     fontSize: 16,
     fontWeight: "800",
   },
 
+  // Khung 3: Đề bài gốc
   originalTargetTitle: {
     fontSize: 14,
     fontWeight: "700",
     color: "#1E3A8A",
     textAlign: "center",
     marginBottom: 8,
+    marginTop: 4,
     letterSpacing: 0.5,
   },
   originalTargetBox: {
@@ -1020,6 +1189,7 @@ const styles = StyleSheet.create({
     textAlign: "center",
   },
 
+  // Khung 4: Khoanh tròn lỗi sai
   errorBoxBorder: {
     borderColor: "#DC2626",
     backgroundColor: "#FFFBFB",
@@ -1035,6 +1205,7 @@ const styles = StyleSheet.create({
   errorNoticeText: {
     fontSize: 14,
     color: "#991B1B",
+    marginTop: 4,
     marginBottom: 10,
     lineHeight: 20,
   },
@@ -1042,22 +1213,13 @@ const styles = StyleSheet.create({
     marginBottom: 12,
     position: "relative",
   },
-  textLineOverlayRow: {
-    flexDirection: "row",
-    alignItems: "center",
-  },
-  errorWordUnderline: {
-    color: "#DC2626",
-    fontWeight: "700",
-    textDecorationLine: "underline",
-  },
   circleHighlight: {
     position: "absolute",
-    height: 28,
-    borderRadius: 14,
+    height: 30,
+    borderRadius: 15,
     borderWidth: 2.5,
     borderColor: "#DC2626",
-    backgroundColor: "rgba(220, 38, 38, 0.12)",
+    backgroundColor: "rgba(220, 38, 38, 0.15)",
   },
   errorListCard: {
     backgroundColor: "#FEF2F2",
@@ -1075,6 +1237,7 @@ const styles = StyleSheet.create({
   errorItemRow: {
     flexDirection: "row",
     alignItems: "center",
+    flexWrap: "wrap",
     marginBottom: 4,
   },
   errorItemWrong: {
@@ -1099,6 +1262,7 @@ const styles = StyleSheet.create({
     color: "#16A34A",
   },
 
+  // Khung 5: Kết quả chấm điểm
   gradingBoxBorderWrong: {
     borderColor: "#EA580C",
   },
@@ -1119,6 +1283,7 @@ const styles = StyleSheet.create({
     borderBottomColor: "#E2E8F0",
     paddingBottom: 12,
     marginBottom: 12,
+    marginTop: 4,
   },
   scoreSubTitle: {
     fontSize: 12,
@@ -1224,179 +1389,9 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
 
-  // Modal Máy ảnh
-  cameraModalOverlay: {
-    flex: 1,
-    backgroundColor: "rgba(15, 23, 42, 0.85)",
-    justifyContent: "center",
-    alignItems: "center",
-    padding: 16,
-  },
-  cameraModalContainer: {
-    width: "100%",
-    maxWidth: 420,
-    backgroundColor: "#0F172A",
-    borderRadius: 20,
-    padding: 16,
-    borderWidth: 1.5,
-    borderColor: "#334155",
-    alignItems: "center",
-  },
-  cameraHeader: {
-    width: "100%",
-    flexDirection: "row",
-    justifyContent: "space-between",
-    alignItems: "center",
-    marginBottom: 14,
-  },
-  cameraHeaderTitle: {
-    fontSize: 15,
-    fontWeight: "700",
-    color: "#F8FAFC",
-  },
-  cameraCloseBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: "#334155",
-    justifyContent: "center",
-    alignItems: "center",
-  },
-  cameraCloseBtnText: {
-    color: "#F8FAFC",
-    fontSize: 16,
-    fontWeight: "700",
-  },
-  cameraViewfinder: {
-    width: "100%",
-    height: 220,
-    backgroundColor: "#1E293B",
-    borderRadius: 16,
-    borderWidth: 1.5,
-    borderColor: "#475569",
-    position: "relative",
-    justifyContent: "center",
-    alignItems: "center",
-    overflow: "hidden",
-    padding: 14,
-  },
-  cameraCornerTL: {
-    position: "absolute",
-    top: 8,
-    left: 8,
-    width: 24,
-    height: 24,
-    borderTopWidth: 3,
-    borderLeftWidth: 3,
-    borderColor: "#FACC15",
-  },
-  cameraCornerTR: {
-    position: "absolute",
-    top: 8,
-    right: 8,
-    width: 24,
-    height: 24,
-    borderTopWidth: 3,
-    borderRightWidth: 3,
-    borderColor: "#FACC15",
-  },
-  cameraCornerBL: {
-    position: "absolute",
-    bottom: 8,
-    left: 8,
-    width: 24,
-    height: 24,
-    borderBottomWidth: 3,
-    borderLeftWidth: 3,
-    borderColor: "#FACC15",
-  },
-  cameraCornerBR: {
-    position: "absolute",
-    bottom: 8,
-    right: 8,
-    width: 24,
-    height: 24,
-    borderBottomWidth: 3,
-    borderRightWidth: 3,
-    borderColor: "#FACC15",
-  },
-  cameraPaperPreview: {
-    width: "90%",
-    height: 100,
-    backgroundColor: "#FFFFFF",
-    borderRadius: 10,
-    flexDirection: "row",
-    overflow: "hidden",
-    borderWidth: 1,
-    borderColor: "#CBD5E1",
-  },
-  cameraGuideText: {
-    fontSize: 12,
-    color: "#94A3B8",
-    marginTop: 12,
-    textAlign: "center",
-  },
-  cameraOptionsRow: {
-    flexDirection: "row",
-    gap: 8,
-    marginTop: 14,
-    marginBottom: 16,
-  },
-  cameraModeTag: {
-    paddingVertical: 6,
-    paddingHorizontal: 10,
-    borderRadius: 8,
-    backgroundColor: "#1E293B",
-    borderWidth: 1,
-    borderColor: "#475569",
-  },
-  cameraModeTagActive: {
-    backgroundColor: "#2563EB",
-    borderColor: "#3B82F6",
-  },
-  cameraModeTagText: {
-    fontSize: 12,
-    color: "#F8FAFC",
-    fontWeight: "600",
-  },
-  shutterRow: {
-    alignItems: "center",
-    marginBottom: 6,
-  },
-  shutterButtonOuter: {
-    width: 68,
-    height: 68,
-    borderRadius: 34,
-    backgroundColor: "#F8FAFC",
-    justifyContent: "center",
-    alignItems: "center",
-    borderWidth: 4,
-    borderColor: "#EF4444",
-    shadowColor: "#EF4444",
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.5,
-    shadowRadius: 6,
-    elevation: 6,
-  },
-  shutterButtonInner: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    backgroundColor: "#FFFFFF",
-    justifyContent: "center",
-    alignItems: "center",
-  },
-  shutterHintText: {
-    fontSize: 12,
-    color: "#CBD5E1",
-    marginTop: 8,
-    fontWeight: "600",
-  },
-
-  // Ảnh chụp thật từ Camera
   realPhotoCard: {
     width: "100%",
-    height: 180,
+    height: 190,
     backgroundColor: "#0F172A",
     borderRadius: 12,
     overflow: "hidden",
@@ -1427,4 +1422,3 @@ const styles = StyleSheet.create({
     fontWeight: "700",
   },
 });
-

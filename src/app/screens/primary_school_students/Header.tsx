@@ -1,4 +1,5 @@
 import React from 'react';
+import { useNavigation } from '@react-navigation/native';
 import { StatusBar } from 'expo-status-bar';
 import {
   View,
@@ -21,14 +22,33 @@ interface HeaderProps {
   classes?: ClassInfo[] | any[];
   selectedClass?: string;
   setSelectedClass?: (cls: string) => void;
+  onBack?: () => void;
+  showBackButton?: boolean;
 }
 
 const Header = ({
+  navigation,
   name,
   classes = [],
   selectedClass = 'Lớp 1',
   setSelectedClass,
+  onBack,
+  showBackButton = true,
 }: HeaderProps) => {
+  const fallbackNavigation = useNavigation<any>();
+  const nav = navigation || fallbackNavigation;
+
+  const handleBack = () => {
+    if (onBack) {
+      onBack();
+      return;
+    }
+    if (nav?.canGoBack?.()) {
+      nav.goBack();
+    } else if (nav?.navigate) {
+      nav.navigate('RoleSelection');
+    }
+  };
   // Xử lý danh sách lớp an toàn tuyệt đối, không bao giờ sinh ra "Lớp undefined"
   const normalizedClasses = React.useMemo(() => {
     const list = Array.isArray(classes) && classes.length > 0
@@ -70,6 +90,20 @@ const Header = ({
 
       {/* Toàn bộ khối tiêu đề chào hỏi và các nút lớp nằm trong nền xanh dương theo hình 1 */}
       <View style={styles.header}>
+        {showBackButton && (
+          <TouchableOpacity
+            style={styles.backButton}
+            onPress={handleBack}
+            activeOpacity={0.75}
+            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+            accessibilityRole="button"
+            accessibilityLabel="Quay lại trang trước"
+          >
+            <Text style={styles.backButtonIcon}>←</Text>
+            <Text style={styles.backButtonText}>Quay lại</Text>
+          </TouchableOpacity>
+        )}
+
         <Text style={styles.headerTitle}>
           Chào con {displayName} đang học {currentClass}! 👋
         </Text>
@@ -121,6 +155,30 @@ const styles = StyleSheet.create({
     // Tự động thụt lề bằng chiều cao Status Bar của Android + 16px khoảng đệm
     paddingTop: Platform.OS === 'android' ? (RNStatusBar.currentHeight || 0) + 16 : 20,
     paddingBottom: 18,
+  },
+  backButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    backgroundColor: 'rgba(255, 255, 255, 0.22)',
+    borderWidth: 1.5,
+    borderColor: 'rgba(255, 255, 255, 0.5)',
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 20,
+    marginBottom: 10,
+    gap: 6,
+  },
+  backButtonIcon: {
+    color: '#FFFFFF',
+    fontSize: 18,
+    fontWeight: '800',
+    lineHeight: 20,
+  },
+  backButtonText: {
+    color: '#FFFFFF',
+    fontSize: 14,
+    fontWeight: '700',
   },
   headerTitle: {
     fontSize: 22,

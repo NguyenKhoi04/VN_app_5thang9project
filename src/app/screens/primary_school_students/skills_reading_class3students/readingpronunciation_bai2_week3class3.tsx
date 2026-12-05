@@ -431,6 +431,11 @@ export default function PracticeReadingScreen({ navigation, route }: any) {
         setSelectedClass={setSelectedClass}
         navigation={navigation}
         route={route}
+        onBack={() =>
+          navigation?.canGoBack?.()
+            ? navigation.goBack()
+            : navigation?.navigate?.("ReadingWeekDetailsClass3Topic1Bai2")
+        }
       />
 
       {/* Banner Kỹ năng - ĐÃ SỬA */}

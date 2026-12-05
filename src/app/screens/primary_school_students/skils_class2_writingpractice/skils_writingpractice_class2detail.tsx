@@ -142,6 +142,11 @@ export default function WritingPracticeClass2Detail({ navigation, route }: any) 
         setSelectedClass={setSelectedClass}
         navigation={navigation}
         route={route}
+        onBack={() =>
+          navigation?.canGoBack?.()
+            ? navigation.goBack()
+            : navigation?.navigate?.("WritingPracticeClass2")
+        }
       />
 
       {/* Banner Kỹ năng - ĐÃ SỬA */}
