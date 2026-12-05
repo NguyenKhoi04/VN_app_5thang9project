@@ -11,7 +11,10 @@ async function run() {
 
   // Đoạn văn đã xử lý dấu ngắt nghỉ và dùng Template Literal (dấu `) để tránh lỗi ký tự ngoặc kép
   const textContent = `
-a
+Em nghe và viết chính tả một đoạn văn sau:
+Mỗi  ngày đến trường Mỗi  ngày đến trường là một ngày vui là một ngày vui  với biết bao với biết bao bài học bổ ích bài học bổ ích và bạn bè thân thương và bạn bè thân thương chấm.
+Đò lại
+Mỗi  ngày đến trường là một ngày vui với biết bao bài học bổ ích và bạn bè thân thương chấm.
   `;
   const response = await client.audio.speech.create({
     model: 'FPT.AI-VITs',
@@ -21,7 +24,7 @@ a
     speed: 0.5,// Giảm tốc độ phát âm (0.7 - 0.8 phù hợp cho tiểu học)
   });
   const buffer = await response.arrayBuffer();
-  fs.writeFileSync('speech_alphabet_a.wav', Buffer.from(buffer));
+  fs.writeFileSync('doclop1_doannho.wav', Buffer.from(buffer));
 }
 
 run();
