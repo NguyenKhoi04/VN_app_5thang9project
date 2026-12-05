@@ -60,6 +60,11 @@ export default function ReadingTopicDetailsScreen({ navigation, route }: any) {
         setSelectedClass={setSelectedClass}
         navigation={navigation}
         route={route}
+        onBack={() =>
+          navigation?.canGoBack?.()
+            ? navigation.goBack()
+            : navigation?.navigate?.("ReadingWeekDetailsClass2Topic2week5")
+        }
       />
 
       {/* Banner Kỹ năng - ĐÃ SỬA */}

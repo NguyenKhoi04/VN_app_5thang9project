@@ -70,6 +70,11 @@ export default function PracticeReadingClass2Screen({ navigation, route }: any) 
         setSelectedClass={setSelectedClass}
         navigation={navigation}
         route={route}
+        onBack={() =>
+          navigation?.canGoBack?.()
+            ? navigation.goBack()
+            : navigation?.navigate?.("HomePrimary")
+        }
       />
 
       {/* Banner Kỹ năng */}

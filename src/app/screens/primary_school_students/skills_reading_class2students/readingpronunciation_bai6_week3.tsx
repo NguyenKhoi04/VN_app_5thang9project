@@ -441,6 +441,11 @@ export default function ReadingPronunciationbai6week3Screen({ navigation, route 
         setSelectedClass={setSelectedClass}
         navigation={navigation}
         route={route}
+        onBack={() =>
+          navigation?.canGoBack?.()
+            ? navigation.goBack()
+            : navigation?.navigate?.("ReadingWeekDetailsClass2Topic1week3Bai5")
+        }
       />
 
       {/* Banner Kỹ năng - ĐÃ SỬA */}

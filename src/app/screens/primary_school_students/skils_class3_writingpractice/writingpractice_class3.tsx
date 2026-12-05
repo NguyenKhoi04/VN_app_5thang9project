@@ -51,6 +51,11 @@ export default function WritingPracticeClass3Screen({ navigation, route }: any) 
         setSelectedClass={setSelectedClass}
         navigation={navigation}
         route={route}
+        onBack={() =>
+          navigation?.canGoBack?.()
+            ? navigation.goBack()
+            : navigation?.navigate?.("HomePrimary")
+        }
       />
 
       {/* Banner Kỹ năng */}

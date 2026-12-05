@@ -77,6 +77,11 @@ export default function ReadingTopicDetails_Topic1Class1Screen({ navigation, rou
         setSelectedClass={setSelectedClass}
         navigation={navigation}
         route={route}
+        onBack={() =>
+          navigation?.canGoBack?.()
+            ? navigation.goBack()
+            : navigation?.navigate?.("PracticeReadingClass1")
+        }
       />
 
       {/* Banner Kỹ năng - ĐÃ SỬA */}

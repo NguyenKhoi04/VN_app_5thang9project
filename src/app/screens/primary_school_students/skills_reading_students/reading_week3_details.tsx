@@ -81,6 +81,11 @@ export default function ReadingWeekDetailsScreen({ navigation, route }: any) {
         setSelectedClass={setSelectedClass}
         navigation={navigation}
         route={route}
+        onBack={() =>
+          navigation?.canGoBack?.()
+            ? navigation.goBack()
+            : navigation?.navigate?.("PracticeReadingClass1")
+        }
       />
 
       {/* Banner Kỹ năng - ĐÃ SỬA */}

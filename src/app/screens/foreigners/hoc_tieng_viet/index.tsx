@@ -258,7 +258,7 @@ const styles = StyleSheet.create({
     paddingHorizontal: 20,
     paddingVertical: 14,
     backgroundColor: '#0000FF',
-    marginTop: 30,
+    marginTop: 0,
   },
   backBtn: { padding: 8 },
   backIcon: { fontSize: 22, color: 'white' },
