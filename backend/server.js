@@ -10,6 +10,18 @@ app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 app.use('/text-to-speech', express.static(path.join(__dirname, '../text-to-speech')));
 app.use('/audio', express.static(path.join(__dirname, '../text-to-speech')));
+app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
+// File âm thanh / hình ảnh do trang ADMIN upload (cột am_thanh, hinh_anh của cau_hoi_nn, ...)
+// được lưu trong VIETNAM_website_admin/backend/uploads -> phục vụ luôn cho ứng dụng.
+// Có thể đổi đường dẫn bằng biến môi trường ADMIN_UPLOADS_DIR.
+const ADMIN_UPLOADS_DIR =
+  process.env.ADMIN_UPLOADS_DIR ||
+  path.join(__dirname, '../../../VIETNAM_website_admin/backend/uploads');
+app.use('/uploads', express.static(ADMIN_UPLOADS_DIR));
+console.log('📁 Phục vụ file admin upload từ:', ADMIN_UPLOADS_DIR);
+app.use('/assets', express.static(path.join(__dirname, '../assets')));
+app.use('/images', express.static(path.join(__dirname, '../assets/images')));
 
 // Middleware tự động nhận diện vùng miền từ Header 'x-region' hoặc query 'region'
 app.use((req, res, next) => {

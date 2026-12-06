@@ -1,10 +1,12 @@
 // Phần 3 - Bài 5: Bài tập tổng hợp (Comprehensive Practice)
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, SafeAreaView,
-  ScrollView, TextInput, Alert, ActivityIndicator,
+  ScrollView, TextInput, Alert, ActivityIndicator, Image,
 } from 'react-native';
-import { API_ENDPOINTS } from '../../../../../config/api';
+import { createAudioPlayer } from 'expo-audio';
+import * as Speech from 'expo-speech';
+import { API_ENDPOINTS, BASE_URL } from '../../../../../config/api';
 
 const THEME = '#059669';
 type SectionKey = 'tracNghiem' | 'dienTu' | 'nguPhap' | 'hoiThoai' | 'nghe';
@@ -100,28 +102,269 @@ interface HoiThoaiDang3Item {
   wordBank: string[];
 }
 
+interface NgheOptionChoice {
+  key: string;
+  text: string;
+  image?: string;
+}
+
+// Loại 2: Phương án
 interface NgheDang1Item {
   id: number;
   cat?: string;
-  audio: string;
-  opts: string[];
+  questionText: string;
+  isTranscriptOnly?: boolean;
+  opts: NgheOptionChoice[];
   ans: string;
+  amThanh: string | null;
+  audioUri: string | null;
+  ttsText: string;
+  hinhAnh: string | null;
 }
 
+// Loại 1: Điền tay
 interface NgheDang2Item {
   id: number;
   cat?: string;
-  audio: string;
+  questionText: string;
+  sentence: string;
+  hintText: string;
   ans: string;
+  amThanh: string | null;
+  audioUri: string | null;
+  ttsText: string;
+  hinhAnh: string | null;
 }
 
+// Loại 3: Phương án, mỗi phương án kèm hình ảnh
 interface NgheDang3Item {
   id: number;
   cat?: string;
-  audio: string;
-  emojis: string[];
+  questionText: string;
+  isTranscriptOnly?: boolean;
+  opts: NgheOptionChoice[];
   ans: string;
+  amThanh: string | null;
+  audioUri: string | null;
+  ttsText: string;
+  hinhAnh: string | null;
 }
+
+// ─────────────────────────────────────────────────────────────
+// HELPERS CHO ÂM THANH (am_thanh), HÌNH ẢNH (hinh_anh) & PHƯƠNG ÁN (du_lieu_phuong_an)
+// ─────────────────────────────────────────────────────────────
+// Hỗ trợ nhiều phương án (A → Z), không giới hạn 4-5 phương án
+const OPTION_KEYS = Array.from({ length: 26 }, (_, i) => String.fromCharCode(65 + i));
+
+const parseSafeJSON = (raw: any): any => {
+  if (raw === null || raw === undefined) return {};
+  let cur: any = raw;
+  for (let i = 0; i < 2 && typeof cur === 'string'; i++) {
+    const trimmed = cur.trim();
+    if (!trimmed) return {};
+    try {
+      cur = JSON.parse(trimmed);
+    } catch {
+      return {};
+    }
+  }
+  return cur && typeof cur === 'object' ? cur : {};
+};
+
+const cleanNullableStr = (val: any): string | null => {
+  if (val === null || val === undefined) return null;
+  const s = String(val).trim();
+  if (!s || s.toUpperCase() === 'NULL') return null;
+  return s;
+};
+
+const isImagePathOrUrl = (val?: string | null): boolean => {
+  if (!val) return false;
+  const s = val.trim();
+  if (!s) return false;
+  if (/^(https?:\/\/|file:\/\/|data:image\/)/i.test(s)) return true;
+  if (/^\/?(uploads|assets|images)\//i.test(s)) return true;
+  if (/\.(png|jpe?g|webp|gif|bmp)(\?.*)?$/i.test(s)) return true;
+  return false;
+};
+
+// Mã hoá đường dẫn (tên file admin up lên có thể chứa dấu cách / tiếng Việt có dấu)
+const safeEncodePath = (p: string): string => {
+  try {
+    return encodeURI(decodeURI(p));
+  } catch {
+    return encodeURI(p);
+  }
+};
+
+const resolveAudioUri = (rawPath?: string | null): string | null => {
+  const clean = cleanNullableStr(rawPath);
+  if (!clean) return null;
+  if (/^data:audio\//i.test(clean)) return clean;
+  if (/^(https?:\/\/|file:\/\/)/i.test(clean)) return safeEncodePath(clean);
+  const rel = safeEncodePath(clean.replace(/\\/g, '/').replace(/^\/+/, ''));
+  const adminBase = (process.env.EXPO_PUBLIC_ADMIN_URL || BASE_URL || '').replace(/\/+$/, '');
+  const apiBase = (BASE_URL || '').replace(/\/+$/, '');
+  if (rel.startsWith('uploads/')) return `${adminBase}/${rel}`;
+  if (rel.startsWith('text-to-speech/') || rel.startsWith('audio/') || rel.startsWith('assets/')) {
+    return `${apiBase}/${rel}`;
+  }
+  return `${apiBase}/text-to-speech/${rel}`;
+};
+
+const resolveImageUri = (rawPath?: string | null): string | null => {
+  const clean = cleanNullableStr(rawPath);
+  if (!clean || !isImagePathOrUrl(clean)) return null;
+  if (/^(https?:\/\/|file:\/\/|data:image\/)/i.test(clean)) return clean;
+  const rel = clean.replace(/^\/+/, '');
+  const adminBase = (process.env.EXPO_PUBLIC_ADMIN_URL || BASE_URL || '').replace(/\/+$/, '');
+  const apiBase = (BASE_URL || '').replace(/\/+$/, '');
+  if (rel.startsWith('uploads/')) return `${adminBase}/${rel}`;
+  if (rel.startsWith('assets/') || rel.startsWith('images/')) return `${apiBase}/${rel}`;
+  return `${apiBase}/images/${rel}`;
+};
+
+const buildTtsText = (deBai: string, dapAn: string, sentence?: string): string => {
+  const raw = (deBai || sentence || '').replace(/^🔊\s*/, '').trim();
+  if (!raw) return dapAn || '';
+  if (raw.includes('___')) {
+    const idx = raw.lastIndexOf('Câu hỏi:');
+    const target = idx >= 0 ? raw.slice(idx + 8).trim() : raw;
+    return target.replace(/___+/g, dapAn || '');
+  }
+  return raw;
+};
+
+const isInstructionalQuestion = (deBai: string): boolean => {
+  const s = (deBai || '').trim();
+  return /câu hỏi\s*:|nghe đoạn|chọn đáp án|chọn hình|điền từ|___/i.test(s);
+};
+
+// Phân tích du_lieu_phuong_an thành 1 trong 3 loại:
+// - 'manual'     (Loại 1: Điền tay)
+// - 'abcd'       (Loại 2: phương án)
+// - 'abcd_image' (Loại 3: phương án, mỗi phương án kèm hình ảnh)
+const parseNgheOptionPayload = (rawPayload: any): {
+  kind: 'manual' | 'abcd' | 'abcd_image';
+  opts: NgheOptionChoice[];
+  sentence: string;
+  hintText: string;
+} => {
+  const p = parseSafeJSON(rawPayload);
+  const rawMode = String(p?.mode || p?.type || p?.loai || '').trim().toLowerCase();
+  const sentence = typeof p?.sentence === 'string' ? p.sentence.trim() : '';
+  const hintText = typeof (p?.text ?? p?.hint ?? p?.goi_y) === 'string'
+    ? String(p?.text ?? p?.hint ?? p?.goi_y).trim()
+    : '';
+
+  if (['manual', 'dien_tay', 'input', 'fill', 'tu_luan'].includes(rawMode)) {
+    return { kind: 'manual', opts: [], sentence, hintText };
+  }
+
+  const extracted: NgheOptionChoice[] = [];
+  const imagesMapOrArr = p?.images || p?.optionImages || p?.hinh_anh_phuong_an;
+
+  if (Array.isArray(p?.options) && p.options.length > 0) {
+    p.options.forEach((item: any, idx: number) => {
+      const key = String(item?.key || OPTION_KEYS[idx] || String.fromCharCode(65 + idx)).trim().toUpperCase();
+      if (typeof item === 'string') {
+        const imgFromArr = Array.isArray(imagesMapOrArr)
+          ? imagesMapOrArr[idx]
+          : imagesMapOrArr?.[key] || imagesMapOrArr?.[key.toLowerCase()];
+        if (isImagePathOrUrl(item) && !imgFromArr) {
+          extracted.push({ key, text: '', image: item.trim() });
+        } else {
+          extracted.push({ key, text: item.trim(), image: cleanNullableStr(imgFromArr) || undefined });
+        }
+      } else if (item && typeof item === 'object') {
+        const rawImg =
+          item.image ?? item.hinh_anh ?? item.img ?? item.url ?? item.emoji ?? item.icon ??
+          (Array.isArray(imagesMapOrArr) ? imagesMapOrArr[idx] : imagesMapOrArr?.[key] || imagesMapOrArr?.[key.toLowerCase()]);
+        const rawTxt = item.text ?? item.label ?? item.title ?? item.content ?? item.value ?? '';
+        extracted.push({
+          key,
+          text: String(rawTxt || '').trim(),
+          image: cleanNullableStr(rawImg) || undefined,
+        });
+      }
+    });
+  }
+
+  if (extracted.length === 0) {
+    const sourceObj = (p?.options && typeof p.options === 'object' && !Array.isArray(p.options)) ? p.options : p;
+    if (sourceObj && typeof sourceObj === 'object') {
+      OPTION_KEYS.forEach((letter, idx) => {
+        const val = sourceObj[letter] !== undefined ? sourceObj[letter] : sourceObj[letter.toLowerCase()];
+        if (val === undefined || val === null || val === '') return;
+        const extraImg = Array.isArray(imagesMapOrArr)
+          ? imagesMapOrArr[idx]
+          : imagesMapOrArr?.[letter] || imagesMapOrArr?.[letter.toLowerCase()];
+
+        if (typeof val === 'object') {
+          const rawImg = val.image ?? val.hinh_anh ?? val.img ?? val.url ?? val.emoji ?? val.icon ?? extraImg;
+          const rawTxt = val.text ?? val.label ?? val.title ?? val.content ?? val.value ?? '';
+          extracted.push({
+            key: letter,
+            text: String(rawTxt || '').trim(),
+            image: cleanNullableStr(rawImg) || undefined,
+          });
+        } else {
+          const strVal = String(val).trim();
+          if (!strVal) return;
+          if (extraImg) {
+            extracted.push({ key: letter, text: strVal, image: cleanNullableStr(extraImg) || undefined });
+          } else if (isImagePathOrUrl(strVal)) {
+            extracted.push({ key: letter, text: '', image: strVal });
+          } else {
+            extracted.push({ key: letter, text: strVal });
+          }
+        }
+      });
+    }
+  }
+
+  if (extracted.length === 0 && Array.isArray(p?.emojis) && p.emojis.length > 0) {
+    p.emojis.slice(0, OPTION_KEYS.length).forEach((em: any, idx: number) => {
+      const s = cleanNullableStr(em);
+      if (s) extracted.push({ key: OPTION_KEYS[idx] || String.fromCharCode(65 + idx), text: '', image: s });
+    });
+  } else if (extracted.length === 0 && Array.isArray(p?.images) && p.images.length > 0) {
+    p.images.slice(0, OPTION_KEYS.length).forEach((im: any, idx: number) => {
+      const s = cleanNullableStr(im);
+      if (s) extracted.push({ key: OPTION_KEYS[idx] || String.fromCharCode(65 + idx), text: '', image: s });
+    });
+  }
+
+  if (extracted.length > 0) {
+    const hasOptionImage =
+      ['abcd_image', 'abcd_img', 'image_options', 'options_image', 'image', 'hinh_anh'].includes(rawMode) ||
+      extracted.some((o) => Boolean(o.image));
+    return {
+      kind: hasOptionImage ? 'abcd_image' : 'abcd',
+      opts: extracted,
+      sentence,
+      hintText,
+    };
+  }
+
+  return { kind: 'manual', opts: [], sentence, hintText };
+};
+
+const normalizeChoiceAnswer = (rawAns: any, opts: NgheOptionChoice[]): string => {
+  const s = String(rawAns || '').trim();
+  if (!s) return 'A';
+  const upper = s.toUpperCase();
+  const byKey = opts.find((o) => o.key.toUpperCase() === upper);
+  if (byKey) return byKey.key.toUpperCase();
+  if (/^[A-Z]\s*[.:)]/i.test(s)) return s[0].toUpperCase();
+  const byMediaOrText = opts.find(
+    (o) =>
+      (o.image && o.image.trim() === s) ||
+      (o.text && o.text.trim().toLowerCase() === s.toLowerCase())
+  );
+  if (byMediaOrText) return byMediaOrText.key.toUpperCase();
+  return upper;
+};
 
 // ─────────────────────────────────────────────────────────────
 // PARSER CAU_HOI_NN TỪ MYSQL CHO BÀI 5 TỔNG HỢP (50 CÂU)
@@ -134,13 +377,15 @@ const parseCauHoiNN = (rows: any[]) => {
   });
 
   const tracNghiem = (byDang.trac_nghiem || []).map((q, idx) => {
-    const optsObj = typeof q.du_lieu_phuong_an === 'string' ? JSON.parse(q.du_lieu_phuong_an) : q.du_lieu_phuong_an;
+    const optsObj = parseSafeJSON(q.du_lieu_phuong_an);
     return {
       id: idx + 1,
       cat: q.phan_loai_phu || 'Trắc nghiệm',
       q: q.de_bai,
-      opts: Object.entries(optsObj || {}).map(([k, v]) => `${k}. ${v}`),
-      ans: q.dap_an_chuan,
+      opts: Object.entries(optsObj || {})
+        .filter(([k, v]) => OPTION_KEYS.includes(k.toUpperCase()) && v !== null && v !== '')
+        .map(([k, v]) => `${k.toUpperCase()}. ${v}`),
+      ans: String(q.dap_an_chuan || '').trim().toUpperCase(),
     };
   });
 
@@ -220,40 +465,70 @@ const parseCauHoiNN = (rows: any[]) => {
     };
   });
 
+  // Nghe: Phân loại tự động theo 3 loại du_lieu_phuong_an + hỗ trợ đủ dap_an_chuan, am_thanh, hinh_anh (nếu có)
   const ngheRows = byDang.nghe_dien_tu || [];
-  const ngheDang1 = ngheRows.slice(0, 4).map((q, idx) => {
-    const p = typeof q.du_lieu_phuong_an === 'string' ? JSON.parse(q.du_lieu_phuong_an) : q.du_lieu_phuong_an;
-    return {
-      id: idx + 1,
-      cat: q.phan_loai_phu,
-      audio: `🔊 "${q.de_bai}"`,
-      opts: ((p && p.options) || []).map((o: any) => `${o.key}. ${o.text}`),
-      ans: q.dap_an_chuan,
-    };
-  });
-  const ngheDang2 = ngheRows.slice(4, 7).map((q, idx) => {
-    const p = typeof q.du_lieu_phuong_an === 'string' ? JSON.parse(q.du_lieu_phuong_an) : q.du_lieu_phuong_an;
-    return {
-      id: idx + 1,
-      cat: q.phan_loai_phu,
-      audio: `🔊 "${(p && p.sentence) || q.de_bai}"`,
-      ans: q.dap_an_chuan,
-    };
-  });
-  const ngheDang3Emojis: Record<string, string[]> = {
-    'Nhà ga': ['🚉', '🏠', '🏥', '🏢', '✈️'],
-    'Tôi đặt vé máy bay': ['✈️', '🚗', '🚢', '🚲', '🏍️'],
-    'Tôi bị đau đầu': ['🤕', '😀', '🏃', '🏊', '🍳'],
-  };
-  const ngheDang3 = ngheRows.slice(7, 10).map((q, idx) => {
-    const ems = ngheDang3Emojis[q.de_bai] || ['🏠', '🏫', '🏥', '🏢', '✈️'];
-    return {
-      id: idx + 1,
-      cat: q.phan_loai_phu,
-      audio: `🔊 "${q.de_bai}"`,
-      emojis: ems,
-      ans: ems[0],
-    };
+  const ngheDang1: NgheDang1Item[] = [];
+  const ngheDang2: NgheDang2Item[] = [];
+  const ngheDang3: NgheDang3Item[] = [];
+
+  ngheRows.forEach((q) => {
+    const parsedOpt = parseNgheOptionPayload(q.du_lieu_phuong_an);
+    const amThanh = cleanNullableStr(q.am_thanh);
+    const audioUri = resolveAudioUri(amThanh);
+    const hinhAnh = cleanNullableStr(q.hinh_anh);
+    const rawDeBai = String(q.de_bai || '').trim();
+    const rawDapAn = String(q.dap_an_chuan || '').trim();
+    const ttsText = buildTtsText(rawDeBai, rawDapAn, parsedOpt.sentence);
+
+    if (parsedOpt.kind === 'abcd') {
+      ngheDang1.push({
+        id: ngheDang1.length + 1,
+        cat: q.phan_loai_phu || 'Nghe – Chọn phương án',
+        questionText: rawDeBai.replace(/^🔊\s*/, '').trim(),
+        isTranscriptOnly: !isInstructionalQuestion(rawDeBai),
+        opts: parsedOpt.opts,
+        ans: normalizeChoiceAnswer(rawDapAn, parsedOpt.opts),
+        amThanh,
+        audioUri,
+        ttsText,
+        hinhAnh,
+      });
+    } else if (parsedOpt.kind === 'abcd_image') {
+      ngheDang3.push({
+        id: ngheDang3.length + 1,
+        cat: q.phan_loai_phu || 'Nghe – Chọn phương án kèm hình ảnh',
+        questionText: rawDeBai.replace(/^🔊\s*/, '').trim(),
+        isTranscriptOnly: !isInstructionalQuestion(rawDeBai),
+        opts: parsedOpt.opts,
+        ans: normalizeChoiceAnswer(rawDapAn, parsedOpt.opts),
+        amThanh,
+        audioUri,
+        ttsText,
+        hinhAnh,
+      });
+    } else {
+      const chuThich = cleanNullableStr(q.chu_thich) || '';
+      const sentenceWithBlank =
+        parsedOpt.sentence ||
+        (chuThich.includes('___') ? chuThich : '') ||
+        (rawDeBai.includes('___') ? rawDeBai.replace(/^🔊\s*/, '').trim() : '');
+      const hint =
+        parsedOpt.hintText ||
+        (!chuThich.includes('___') ? chuThich : '');
+
+      ngheDang2.push({
+        id: ngheDang2.length + 1,
+        cat: q.phan_loai_phu || 'Nghe – Điền tay',
+        questionText: rawDeBai.replace(/^🔊\s*/, '').trim(),
+        sentence: sentenceWithBlank,
+        hintText: hint,
+        ans: rawDapAn,
+        amThanh,
+        audioUri,
+        ttsText,
+        hinhAnh,
+      });
+    }
   });
 
   return {
@@ -1168,13 +1443,190 @@ const HoiThoaiDang3: React.FC<{ data?: HoiThoaiDang3Item[] }> = ({ data = [] }) 
 };
 
 // ─────────────────────────────────────────────────────────────
-// NGHE
+// NGHE (HỖ TRỢ ĐỦ: du_lieu_phuong_an 3 LOẠI, dap_an_chuan, am_thanh, hinh_anh)
 // ─────────────────────────────────────────────────────────────
+const useListeningAudio = () => {
+  const playerRef = useRef<any>(null);
+  const subRef = useRef<any>(null);
+  const [playingId, setPlayingId] = useState<number | null>(null);
+
+  const stopAudio = useCallback(() => {
+    try {
+      Speech.stop();
+    } catch (_) {}
+    if (subRef.current) {
+      try {
+        subRef.current.remove();
+      } catch (_) {}
+      subRef.current = null;
+    }
+    if (playerRef.current) {
+      try {
+        playerRef.current.pause();
+      } catch (_) {}
+      try {
+        // expo-audio: giải phóng player bằng remove() (không có release())
+        playerRef.current.remove();
+      } catch (_) {}
+      playerRef.current = null;
+    }
+    setPlayingId(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      stopAudio();
+    };
+  }, [stopAudio]);
+
+  const speakFallback = useCallback((id: number, text: string) => {
+    const cleanText = (text || '').trim();
+    if (!cleanText) {
+      setPlayingId(null);
+      Alert.alert('Thông báo', 'Chưa có nội dung âm thanh cho câu hỏi này.');
+      return;
+    }
+    setPlayingId(id);
+    Speech.speak(cleanText, {
+      language: 'vi-VN',
+      rate: 0.9,
+      onDone: () => setPlayingId((cur) => (cur === id ? null : cur)),
+      onStopped: () => setPlayingId((cur) => (cur === id ? null : cur)),
+      onError: () => setPlayingId((cur) => (cur === id ? null : cur)),
+    });
+  }, []);
+
+  const togglePlay = useCallback((id: number, audioUri: string | null, ttsText: string) => {
+    if (playingId === id) {
+      stopAudio();
+      return;
+    }
+    stopAudio();
+
+    if (audioUri) {
+      try {
+        const player = createAudioPlayer({ uri: audioUri });
+        playerRef.current = player;
+        setPlayingId(id);
+        subRef.current = player.addListener('playbackStatusUpdate', (status: any) => {
+          const state = String(status?.playbackState || '').toLowerCase();
+          if (status?.error || state.includes('error') || state.includes('fail')) {
+            // KHÔNG tự chuyển sang giọng máy (TTS) khi đã có file admin up lên,
+            // vì giọng TTS của máy nghe rất khác ("như ma") và làm tưởng là file bị lỗi giọng.
+            stopAudio();
+            console.warn('Không phát được file âm thanh:', audioUri, status?.error || state);
+            Alert.alert(
+              'Không phát được file âm thanh',
+              `Không tải được file admin đã up lên.\nKiểm tra lại đường dẫn / server:\n${audioUri}`
+            );
+          } else if (status?.didJustFinish) {
+            setPlayingId((cur) => (cur === id ? null : cur));
+          }
+        });
+        player.play();
+        return;
+      } catch (err) {
+        stopAudio();
+        console.warn('Lỗi tạo audio player:', audioUri, err);
+        Alert.alert('Không phát được file âm thanh', `Không tải được file:\n${audioUri}`);
+        return;
+      }
+    }
+
+    // Chỉ dùng giọng máy (TTS) khi câu hỏi KHÔNG có file âm thanh
+    speakFallback(id, ttsText);
+  }, [playingId, speakFallback, stopAudio]);
+
+  return { playingId, togglePlay, stopAudio };
+};
+
+const QuestionMediaVisual: React.FC<{ value?: string | null; imageStyle?: any; emojiStyle?: any }> = ({
+  value,
+  imageStyle,
+  emojiStyle,
+}) => {
+  const [imgError, setImgError] = useState(false);
+  const clean = cleanNullableStr(value);
+  if (!clean) return null;
+  const uri = resolveImageUri(clean);
+
+  if (uri && !imgError) {
+    return (
+      <Image
+        source={{ uri }}
+        style={[styles.questionImage, imageStyle]}
+        resizeMode="contain"
+        onError={() => setImgError(true)}
+      />
+    );
+  }
+
+  return <Text style={[styles.bigEmoji, emojiStyle]}>{clean}</Text>;
+};
+
+const AudioPromptHeader: React.FC<{
+  id: number;
+  playing: boolean;
+  hasAudioFile: boolean;
+  hinhAnh: string | null;
+  questionText: string;
+  isTranscriptOnly?: boolean;
+  onPressPlay: () => void;
+}> = ({ id, playing, hasAudioFile, hinhAnh, questionText, isTranscriptOnly, onPressPlay }) => {
+  const [showTranscript, setShowTranscript] = useState(false);
+
+  return (
+    <View style={{ marginBottom: 12 }}>
+      <TouchableOpacity
+        onPress={onPressPlay}
+        activeOpacity={0.8}
+        style={[
+          styles.audioPlayBtn,
+          playing && { backgroundColor: THEME, borderColor: THEME },
+        ]}
+      >
+        <Text style={styles.audioPlayIcon}>{playing ? '⏸' : '🔊'}</Text>
+        <View style={{ flex: 1 }}>
+          <Text style={[styles.audioPlayTitle, playing && { color: 'white' }]}>
+            {playing ? `Đang phát câu ${id}... (Nhấn để dừng)` : `Câu ${id}: Nhấn để nghe • Tap to listen`}
+          </Text>
+          <Text style={[styles.audioPlaySub, playing && { color: 'rgba(255,255,255,0.85)' }]}>
+            {hasAudioFile ? 'Nguồn: File âm thanh (am_thanh)' : 'Nguồn: Giọng đọc tiếng Việt (TTS)'}
+          </Text>
+        </View>
+      </TouchableOpacity>
+
+      {hinhAnh ? (
+        <View style={styles.questionImageWrap}>
+          <QuestionMediaVisual value={hinhAnh} />
+        </View>
+      ) : null}
+
+      {questionText ? (
+        isTranscriptOnly ? (
+          <View style={styles.transcriptWrap}>
+            <TouchableOpacity onPress={() => setShowTranscript((v) => !v)} style={styles.transcriptToggle}>
+              <Text style={styles.transcriptToggleText}>
+                {showTranscript ? '🙈 Ẩn nội dung nghe' : '👁️ Xem nội dung nghe (nếu không bật loa)'}
+              </Text>
+            </TouchableOpacity>
+            {showTranscript ? <Text style={styles.transcriptText}>“{questionText}”</Text> : null}
+          </View>
+        ) : (
+          <Text style={styles.questionText}>{questionText}</Text>
+        )
+      ) : null}
+    </View>
+  );
+};
+
+// Dạng 1 (Loại phương án phương án)
 const NgheDang1: React.FC<{ data?: NgheDang1Item[] }> = ({ data = [] }) => {
   const list = data;
   const [answers, setAnswers] = useState<Record<number, string>>({});
   const [submitted, setSubmitted] = useState(false);
   const [showResult, setShowResult] = useState(false);
+  const { playingId, togglePlay, stopAudio } = useListeningAudio();
 
   useEffect(() => {
     setAnswers({});
@@ -1183,7 +1635,11 @@ const NgheDang1: React.FC<{ data?: NgheDang1Item[] }> = ({ data = [] }) => {
   }, [data]);
 
   const handleSubmit = () => {
-    if (!list.every(q => answers[q.id])) { Alert.alert('Chưa xong!'); return; }
+    if (!list.every(q => answers[q.id])) {
+      Alert.alert('Chưa xong!', 'Hãy chọn phương án cho tất cả câu hỏi.');
+      return;
+    }
+    stopAudio();
     setSubmitted(true);
     const ok = list.every(q => answers[q.id] === q.ans);
     setShowResult(true);
@@ -1195,94 +1651,52 @@ const NgheDang1: React.FC<{ data?: NgheDang1Item[] }> = ({ data = [] }) => {
   if (list.length === 0) {
     return (
       <View style={styles.questionCard}>
-        <Text style={styles.placeholder}>Đang tải câu hỏi từ database (bài học 9)...</Text>
+        <Text style={styles.placeholder}>Chưa có câu hỏi dạng Nghe – Chọn phương án.</Text>
       </View>
     );
   }
 
   return (
     <View>
-      <Text style={styles.sectionSubTitle}>📌 Dạng 1: Nghe – Trắc nghiệm</Text>
-      {list.map(q => (
-        <View key={q.id} style={styles.questionCard}>
-          {q.cat ? <Text style={styles.catBadge}>🏷️ {q.cat}</Text> : null}
-          <View style={styles.audioPill}><Text style={styles.audioText}>{q.audio}</Text></View>
-          {q.opts.map(opt => {
-            const letter = opt[0];
-            const chosen = answers[q.id] === letter;
-            const correct = submitted && letter === q.ans;
-            const wrong = submitted && chosen && letter !== q.ans;
-            return (
-              <TouchableOpacity key={opt} onPress={() => !submitted && setAnswers(p => ({ ...p, [q.id]: letter }))}
-                style={[styles.optBtn, chosen && !submitted && { borderColor: THEME, backgroundColor: '#D1FAE5' }, correct && { borderColor: '#059669', backgroundColor: '#D1FAE5' }, wrong && { borderColor: '#DC2626', backgroundColor: '#FEE2E2' }]}>
-                <Text style={[styles.optText, wrong && { color: '#DC2626', fontWeight: '700' }]}>{opt}</Text>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
-      ))}
-      {showResult && <ResultBanner correct={allCorrect} onRetry={() => { setSubmitted(false); setShowResult(false); setAnswers({}); }} />}
-      {!showResult && (
-        <TouchableOpacity style={[styles.submitBtn, { backgroundColor: THEME }]} onPress={handleSubmit}>
-          <Text style={styles.submitText}>Kiểm tra • Check</Text>
-        </TouchableOpacity>
-      )}
-    </View>
-  );
-};
-
-const NgheDang2: React.FC<{ data?: NgheDang2Item[] }> = ({ data = [] }) => {
-  const list = data;
-  const [answers, setAnswers] = useState<Record<number, string>>({});
-  const [submitted, setSubmitted] = useState(false);
-  const [showResult, setShowResult] = useState(false);
-
-  useEffect(() => {
-    setAnswers({});
-    setSubmitted(false);
-    setShowResult(false);
-  }, [data]);
-
-  const handleSubmit = () => {
-    if (!list.every(q => answers[q.id]?.trim())) { Alert.alert('Chưa xong!'); return; }
-    setSubmitted(true);
-    const ok = list.every(q => answers[q.id]?.trim().toLowerCase() === q.ans.toLowerCase());
-    setShowResult(true);
-    if (!ok) setTimeout(() => { setSubmitted(false); setShowResult(false); setAnswers({}); }, 120000);
-  };
-
-  const allCorrect = submitted && list.every(q => answers[q.id]?.trim().toLowerCase() === q.ans.toLowerCase());
-
-  if (list.length === 0) {
-    return (
-      <View style={styles.questionCard}>
-        <Text style={styles.placeholder}>Đang tải câu hỏi từ database (bài học 9)...</Text>
-      </View>
-    );
-  }
-
-  return (
-    <View>
-      <Text style={styles.sectionSubTitle}>📌 Dạng 2: Nghe – Tự điền từ</Text>
+      <Text style={styles.sectionSubTitle}>📌 Dạng 1: Nghe – Chọn phương án</Text>
       {list.map(q => {
-        const correct = submitted && answers[q.id]?.trim().toLowerCase() === q.ans.toLowerCase();
-        const wrong = submitted && !correct;
-        const parts = q.audio.split('___');
+        const userChoice = answers[q.id];
+        const isQuestionWrong = submitted && userChoice !== q.ans;
         return (
           <View key={q.id} style={styles.questionCard}>
             {q.cat ? <Text style={styles.catBadge}>🏷️ {q.cat}</Text> : null}
-            <View style={[styles.audioPill, { flexWrap: 'wrap' }]}>
-              <Text style={styles.audioText}>{parts[0]}</Text>
-              <TextInput
-                style={[styles.inlineInput, correct && { borderColor: '#059669', color: '#059669' }, wrong && { borderColor: '#DC2626', color: '#DC2626' }]}
-                value={answers[q.id] || ''}
-                onChangeText={t => !submitted && setAnswers(p => ({ ...p, [q.id]: t }))}
-                editable={!submitted}
-                placeholder="..."
-              />
-              <Text style={styles.audioText}>{parts[1] || ''}</Text>
-            </View>
-            {wrong && <Text style={styles.correctHint}>✓ Đáp án: {q.ans}</Text>}
+            <AudioPromptHeader
+              id={q.id}
+              playing={playingId === q.id}
+              hasAudioFile={Boolean(q.audioUri)}
+              hinhAnh={q.hinhAnh}
+              questionText={q.questionText}
+              isTranscriptOnly={q.isTranscriptOnly}
+              onPressPlay={() => togglePlay(q.id, q.audioUri, q.ttsText)}
+            />
+            {q.opts.map(opt => {
+              const letter = opt.key.toUpperCase();
+              const chosen = userChoice === letter;
+              const correct = submitted && letter === q.ans;
+              const wrong = submitted && chosen && letter !== q.ans;
+              return (
+                <TouchableOpacity
+                  key={letter}
+                  onPress={() => !submitted && setAnswers(p => ({ ...p, [q.id]: letter }))}
+                  style={[
+                    styles.optBtn,
+                    chosen && !submitted && { borderColor: THEME, backgroundColor: '#D1FAE5' },
+                    correct && { borderColor: '#059669', backgroundColor: '#D1FAE5' },
+                    wrong && { borderColor: '#DC2626', backgroundColor: '#FEE2E2' },
+                  ]}
+                >
+                  <Text style={[styles.optText, wrong && { color: '#DC2626', fontWeight: '700' }]}>
+                    {letter}. {opt.text}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+            {isQuestionWrong ? <Text style={styles.correctHint}>✓ Đáp án đúng: {q.ans}</Text> : null}
           </View>
         );
       })}
@@ -1296,11 +1710,129 @@ const NgheDang2: React.FC<{ data?: NgheDang2Item[] }> = ({ data = [] }) => {
   );
 };
 
+// Dạng 2 (Loại phương án Điền tay)
+const NgheDang2: React.FC<{ data?: NgheDang2Item[] }> = ({ data = [] }) => {
+  const list = data;
+  const [answers, setAnswers] = useState<Record<number, string>>({});
+  const [submitted, setSubmitted] = useState(false);
+  const [showResult, setShowResult] = useState(false);
+  const { playingId, togglePlay, stopAudio } = useListeningAudio();
+
+  useEffect(() => {
+    setAnswers({});
+    setSubmitted(false);
+    setShowResult(false);
+  }, [data]);
+
+  const checkItemCorrect = (q: NgheDang2Item) =>
+    (answers[q.id] || '').trim().toLowerCase() === (q.ans || '').trim().toLowerCase();
+
+  const handleSubmit = () => {
+    if (!list.every(q => answers[q.id]?.trim())) {
+      Alert.alert('Chưa xong!', 'Hãy điền đáp án cho tất cả câu hỏi.');
+      return;
+    }
+    stopAudio();
+    setSubmitted(true);
+    const ok = list.every(checkItemCorrect);
+    setShowResult(true);
+    if (!ok) setTimeout(() => { setSubmitted(false); setShowResult(false); setAnswers({}); }, 120000);
+  };
+
+  const allCorrect = submitted && list.every(checkItemCorrect);
+
+  if (list.length === 0) {
+    return (
+      <View style={styles.questionCard}>
+        <Text style={styles.placeholder}>Chưa có câu hỏi dạng Nghe – Điền tay.</Text>
+      </View>
+    );
+  }
+
+  return (
+    <View>
+      <Text style={styles.sectionSubTitle}>📌 Dạng 2: Nghe – Điền tay</Text>
+      {list.map(q => {
+        const correct = submitted && checkItemCorrect(q);
+        const wrong = submitted && !correct;
+        const hasBlankSentence = Boolean(q.sentence && q.sentence.includes('___'));
+        const parts = hasBlankSentence ? q.sentence.split('___') : [];
+        const displayPrompt = hasBlankSentence && q.questionText.includes(q.sentence)
+          ? q.questionText.replace(q.sentence, '').replace(/câu hỏi\s*:\s*$/i, '').trim()
+          : q.questionText;
+
+        return (
+          <View key={q.id} style={styles.questionCard}>
+            {q.cat ? <Text style={styles.catBadge}>🏷️ {q.cat}</Text> : null}
+            <AudioPromptHeader
+              id={q.id}
+              playing={playingId === q.id}
+              hasAudioFile={Boolean(q.audioUri)}
+              hinhAnh={q.hinhAnh}
+              questionText={displayPrompt}
+              isTranscriptOnly={!hasBlankSentence && !isInstructionalQuestion(q.questionText)}
+              onPressPlay={() => togglePlay(q.id, q.audioUri, q.ttsText)}
+            />
+
+            {q.hintText ? (
+              <Text style={styles.manualHintBox}>💡 Gợi ý từ: {q.hintText}</Text>
+            ) : null}
+
+            {hasBlankSentence ? (
+              <View style={[styles.audioPill, { marginBottom: 10 }]}>
+                <Text style={styles.audioText}>{parts[0]}</Text>
+                <View style={[
+                  styles.blankBox,
+                  correct && { borderColor: '#059669', backgroundColor: '#D1FAE5' },
+                  wrong && { borderColor: '#DC2626', backgroundColor: '#FEE2E2' },
+                ]}>
+                  <Text style={[
+                    styles.blankText,
+                    correct && { color: '#059669' },
+                    wrong && { color: '#DC2626' },
+                  ]}>
+                    {answers[q.id]?.trim() ? answers[q.id] : '___'}
+                  </Text>
+                </View>
+                <Text style={styles.audioText}>{parts.slice(1).join('___')}</Text>
+              </View>
+            ) : null}
+
+            <TextInput
+              style={[
+                styles.typeInput,
+                correct && { borderColor: '#059669', backgroundColor: '#D1FAE5' },
+                wrong && { borderColor: '#DC2626', backgroundColor: '#FEE2E2' },
+              ]}
+              value={answers[q.id] || ''}
+              onChangeText={t => !submitted && setAnswers(p => ({ ...p, [q.id]: t }))}
+              editable={!submitted}
+              placeholder="Nhập đáp án tiếng Việt tại đây..."
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+
+            {wrong ? <Text style={styles.correctHint}>✓ Đáp án chuẩn: {q.ans}</Text> : null}
+          </View>
+        );
+      })}
+      {showResult && <ResultBanner correct={allCorrect} onRetry={() => { setSubmitted(false); setShowResult(false); setAnswers({}); }} />}
+      {!showResult && (
+        <TouchableOpacity style={[styles.submitBtn, { backgroundColor: THEME }]} onPress={handleSubmit}>
+          <Text style={styles.submitText}>Kiểm tra • Check</Text>
+        </TouchableOpacity>
+      )}
+    </View>
+  );
+};
+
+// Dạng 3 (Loại phương án phương án, mỗi phương án kèm hình ảnh)
 const NgheDang3: React.FC<{ data?: NgheDang3Item[] }> = ({ data = [] }) => {
   const list = data;
   const [answers, setAnswers] = useState<Record<number, string>>({});
   const [submitted, setSubmitted] = useState(false);
   const [showResult, setShowResult] = useState(false);
+  const { playingId, togglePlay, stopAudio } = useListeningAudio();
 
   useEffect(() => {
     setAnswers({});
@@ -1309,7 +1841,11 @@ const NgheDang3: React.FC<{ data?: NgheDang3Item[] }> = ({ data = [] }) => {
   }, [data]);
 
   const handleSubmit = () => {
-    if (!list.every(q => answers[q.id])) { Alert.alert('Chưa xong!'); return; }
+    if (!list.every(q => answers[q.id])) {
+      Alert.alert('Chưa xong!', 'Hãy chọn phương án hình ảnh cho tất cả câu hỏi.');
+      return;
+    }
+    stopAudio();
     setSubmitted(true);
     const ok = list.every(q => answers[q.id] === q.ans);
     setShowResult(true);
@@ -1321,33 +1857,84 @@ const NgheDang3: React.FC<{ data?: NgheDang3Item[] }> = ({ data = [] }) => {
   if (list.length === 0) {
     return (
       <View style={styles.questionCard}>
-        <Text style={styles.placeholder}>Đang tải câu hỏi từ database (bài học 9)...</Text>
+        <Text style={styles.placeholder}>Chưa có câu hỏi dạng Nghe – Chọn phương án kèm hình ảnh.</Text>
       </View>
     );
   }
 
   return (
     <View>
-      <Text style={styles.sectionSubTitle}>📌 Dạng 3: Nghe – Chọn hình ảnh</Text>
-      {list.map(q => (
-        <View key={q.id} style={styles.questionCard}>
-          {q.cat ? <Text style={styles.catBadge}>🏷️ {q.cat}</Text> : null}
-          <View style={styles.audioPill}><Text style={styles.audioText}>{q.audio}</Text></View>
-          <View style={styles.emojiGrid}>
-            {q.emojis.map(em => {
-              const chosen = answers[q.id] === em;
-              const correct = submitted && em === q.ans;
-              const wrong = submitted && chosen && em !== q.ans;
-              return (
-                <TouchableOpacity key={em} onPress={() => !submitted && setAnswers(p => ({ ...p, [q.id]: em }))}
-                  style={[styles.emojiCard, chosen && !submitted && { borderColor: THEME }, correct && { borderColor: '#059669', backgroundColor: '#D1FAE5' }, wrong && { borderColor: '#DC2626', backgroundColor: '#FEE2E2' }]}>
-                  <Text style={styles.emojiCardText}>{em}</Text>
-                </TouchableOpacity>
-              );
-            })}
+      <Text style={styles.sectionSubTitle}>📌 Dạng 3: Nghe – Chọn phương án (kèm hình ảnh)</Text>
+      {list.map(q => {
+        const userChoice = answers[q.id];
+        const isQuestionWrong = submitted && userChoice !== q.ans;
+        return (
+          <View key={q.id} style={styles.questionCard}>
+            {q.cat ? <Text style={styles.catBadge}>🏷️ {q.cat}</Text> : null}
+            <AudioPromptHeader
+              id={q.id}
+              playing={playingId === q.id}
+              hasAudioFile={Boolean(q.audioUri)}
+              hinhAnh={q.hinhAnh}
+              questionText={q.questionText}
+              isTranscriptOnly={q.isTranscriptOnly}
+              onPressPlay={() => togglePlay(q.id, q.audioUri, q.ttsText)}
+            />
+
+            <View style={styles.imageOptionGrid}>
+              {q.opts.map(opt => {
+                const letter = opt.key.toUpperCase();
+                const chosen = userChoice === letter;
+                const correct = submitted && letter === q.ans;
+                const wrong = submitted && chosen && letter !== q.ans;
+                return (
+                  <TouchableOpacity
+                    key={letter}
+                    activeOpacity={0.8}
+                    onPress={() => !submitted && setAnswers(p => ({ ...p, [q.id]: letter }))}
+                    style={[
+                      styles.imageOptionCard,
+                      chosen && !submitted && { borderColor: THEME, backgroundColor: '#D1FAE5' },
+                      correct && { borderColor: '#059669', backgroundColor: '#D1FAE5' },
+                      wrong && { borderColor: '#DC2626', backgroundColor: '#FEE2E2' },
+                    ]}
+                  >
+                    <View style={[
+                      styles.imageOptionBadge,
+                      chosen && !submitted && { backgroundColor: THEME },
+                      correct && { backgroundColor: '#059669' },
+                      wrong && { backgroundColor: '#DC2626' },
+                    ]}>
+                      <Text style={[
+                        styles.imageOptionBadgeText,
+                        (chosen || correct || wrong) && { color: 'white' },
+                      ]}>
+                        {letter}
+                      </Text>
+                    </View>
+
+                    {opt.image ? (
+                      <QuestionMediaVisual
+                        value={opt.image}
+                        imageStyle={styles.optionImageThumb}
+                        emojiStyle={styles.optionEmojiThumb}
+                      />
+                    ) : null}
+
+                    {opt.text ? (
+                      <Text style={[styles.imageOptionLabel, wrong && { color: '#DC2626', fontWeight: '700' }]}>
+                        {opt.text}
+                      </Text>
+                    ) : null}
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            {isQuestionWrong ? <Text style={styles.correctHint}>✓ Đáp án đúng: {q.ans}</Text> : null}
           </View>
-        </View>
-      ))}
+        );
+      })}
       {showResult && <ResultBanner correct={allCorrect} onRetry={() => { setSubmitted(false); setShowResult(false); setAnswers({}); }} />}
       {!showResult && (
         <TouchableOpacity style={[styles.submitBtn, { backgroundColor: THEME }]} onPress={handleSubmit}>
@@ -1451,9 +2038,13 @@ const Phan3Bai5: React.FC<Props> = ({ navigation }) => {
         return (
           <View>
             <View style={styles.subTabRow}>
-              {[1, 2, 3].map(n => (
-                <TouchableOpacity key={n} onPress={() => setNgheTab(n)} style={[styles.subTab, ngheTab === n && { backgroundColor: THEME }]}>
-                  <Text style={[styles.subTabText, ngheTab === n && { color: 'white' }]}>Dạng {n}</Text>
+              {[
+                { n: 1, label: 'Phương án' },
+                { n: 2, label: 'Điền tay' },
+                { n: 3, label: 'Phương án + Hình' },
+              ].map(t => (
+                <TouchableOpacity key={t.n} onPress={() => setNgheTab(t.n)} style={[styles.subTab, ngheTab === t.n && { backgroundColor: THEME }]}>
+                  <Text style={[styles.subTabText, ngheTab === t.n && { color: 'white' }]}>{t.label}</Text>
                 </TouchableOpacity>
               ))}
             </View>
@@ -1567,6 +2158,48 @@ const styles = StyleSheet.create({
 
   audioPill: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', backgroundColor: '#D1FAE5', borderRadius: 12, padding: 12, marginBottom: 12 },
   audioText: { fontSize: 13, color: '#065F46', fontWeight: '600', lineHeight: 20 },
+
+  audioPlayBtn: {
+    flexDirection: 'row', alignItems: 'center', gap: 12,
+    backgroundColor: '#ECFDF5', borderWidth: 1.5, borderColor: '#6EE7B7',
+    borderRadius: 12, paddingVertical: 12, paddingHorizontal: 14, marginBottom: 10,
+  },
+  audioPlayIcon: { fontSize: 22 },
+  audioPlayTitle: { fontSize: 13, fontWeight: '800', color: '#065F46' },
+  audioPlaySub: { fontSize: 11, color: '#059669', marginTop: 2 },
+
+  questionImageWrap: {
+    alignItems: 'center', justifyContent: 'center',
+    backgroundColor: '#F8FAFC', borderRadius: 12, padding: 10, marginBottom: 10,
+    borderWidth: 1, borderColor: '#E2E8F0',
+  },
+  questionImage: { width: '100%', height: 150, borderRadius: 10 },
+
+  transcriptWrap: { marginTop: 2 },
+  transcriptToggle: { alignSelf: 'flex-start', paddingVertical: 4, paddingHorizontal: 8, borderRadius: 8, backgroundColor: '#F1F5F9' },
+  transcriptToggleText: { fontSize: 11, fontWeight: '600', color: '#475569' },
+  transcriptText: { fontSize: 13, color: '#334155', fontStyle: 'italic', marginTop: 6, backgroundColor: '#F8FAFC', padding: 8, borderRadius: 8 },
+
+  manualHintBox: {
+    fontSize: 12, color: '#065F46', fontWeight: '600',
+    backgroundColor: '#ECFDF5', borderRadius: 8, paddingVertical: 8, paddingHorizontal: 10,
+    marginBottom: 10, borderWidth: 1, borderColor: '#A7F3D0',
+  },
+
+  imageOptionGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, justifyContent: 'space-between' },
+  imageOptionCard: {
+    width: '48%', minHeight: 120, borderRadius: 14, borderWidth: 2, borderColor: '#E2E8F0',
+    backgroundColor: '#F8FAFC', padding: 10, alignItems: 'center', justifyContent: 'center',
+  },
+  imageOptionBadge: {
+    alignSelf: 'flex-start', minWidth: 26, height: 26, borderRadius: 13,
+    backgroundColor: '#E2E8F0', alignItems: 'center', justifyContent: 'center',
+    paddingHorizontal: 6, marginBottom: 6,
+  },
+  imageOptionBadgeText: { fontSize: 12, fontWeight: '800', color: '#334155' },
+  optionImageThumb: { width: 88, height: 72, borderRadius: 8, marginVertical: 4 },
+  optionEmojiThumb: { fontSize: 36, textAlign: 'center', marginVertical: 4 },
+  imageOptionLabel: { fontSize: 12, fontWeight: '600', color: '#1E293B', textAlign: 'center', marginTop: 4 },
 
   emojiGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 10, justifyContent: 'center' },
   emojiCard: { width: 70, height: 70, borderRadius: 14, borderWidth: 2.5, borderColor: '#E2E8F0', alignItems: 'center', justifyContent: 'center', backgroundColor: '#F8FAFC' },
