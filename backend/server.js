@@ -10,6 +10,10 @@ app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 app.use('/text-to-speech', express.static(path.join(__dirname, '../text-to-speech')));
 app.use('/audio', express.static(path.join(__dirname, '../text-to-speech')));
+app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
+app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
+app.use('/assets', express.static(path.join(__dirname, '../assets')));
+app.use('/images', express.static(path.join(__dirname, '../assets/images')));
 
 // Middleware tự động nhận diện vùng miền từ Header 'x-region' hoặc query 'region'
 app.use((req, res, next) => {
