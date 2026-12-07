@@ -19,7 +19,9 @@ interface TracNghiemItem {
   id: number;
   cat?: string;
   q: string;
-  opts: string[];
+  opts: NgheOptionChoice[];
+  hasOptionImage?: boolean;
+  hinhAnh?: string | null;
   ans: string;
 }
 
@@ -82,7 +84,9 @@ interface HoiThoaiDang1Item {
   id: number;
   cat?: string;
   q: string;
-  opts: string[];
+  opts: NgheOptionChoice[];
+  hasOptionImage?: boolean;
+  hinhAnh?: string | null;
   ans: string;
 }
 
@@ -153,8 +157,20 @@ interface NgheDang3Item {
 // ─────────────────────────────────────────────────────────────
 // HELPERS CHO ÂM THANH (am_thanh), HÌNH ẢNH (hinh_anh) & PHƯƠNG ÁN (du_lieu_phuong_an)
 // ─────────────────────────────────────────────────────────────
-// Hỗ trợ nhiều phương án (A → Z), không giới hạn 4-5 phương án
-const OPTION_KEYS = Array.from({ length: 26 }, (_, i) => String.fromCharCode(65 + i));
+// Hỗ trợ nhiều phương án không giới hạn (A, B, ..., Z, AA, AB, ...)
+const getOptionKeyByIndex = (idx: number): string => {
+  let n = idx;
+  let key = '';
+  do {
+    key = String.fromCharCode(65 + (n % 26)) + key;
+    n = Math.floor(n / 26) - 1;
+  } while (n >= 0);
+  return key;
+};
+
+const OPTION_KEYS = Array.from({ length: 52 }, (_, i) => getOptionKeyByIndex(i));
+
+const isOptionLetterKey = (k: string): boolean => /^[A-Z]{1,2}$/i.test(String(k || '').trim());
 
 const parseSafeJSON = (raw: any): any => {
   if (raw === null || raw === undefined) return {};
@@ -250,6 +266,24 @@ const parseNgheOptionPayload = (rawPayload: any): {
   sentence: string;
   hintText: string;
 } => {
+  // Hỗ trợ trường hợp chuỗi văn bản nhiều dòng dạng "A. ...\nB. ...\nC. ..."
+  if (typeof rawPayload === 'string') {
+    const trimmed = rawPayload.trim();
+    if (trimmed && !trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+      const lines = trimmed.split(/\r?\n|\s+\|\s+/).map((s) => s.trim()).filter(Boolean);
+      if (lines.length >= 2 && lines.every((l) => /^[A-Z]{1,2}\s*[.:)]\s+/i.test(l))) {
+        const lineOpts: NgheOptionChoice[] = lines.map((l, idx) => {
+          const m = l.match(/^([A-Z]{1,2})\s*[.:)]\s+(.*)$/i);
+          return {
+            key: (m?.[1] || getOptionKeyByIndex(idx)).toUpperCase(),
+            text: (m?.[2] || l).trim(),
+          };
+        });
+        return { kind: 'abcd', opts: lineOpts, sentence: '', hintText: '' };
+      }
+    }
+  }
+
   const p = parseSafeJSON(rawPayload);
   const rawMode = String(p?.mode || p?.type || p?.loai || '').trim().toLowerCase();
   const sentence = typeof p?.sentence === 'string' ? p.sentence.trim() : '';
@@ -264,9 +298,12 @@ const parseNgheOptionPayload = (rawPayload: any): {
   const extracted: NgheOptionChoice[] = [];
   const imagesMapOrArr = p?.images || p?.optionImages || p?.hinh_anh_phuong_an;
 
-  if (Array.isArray(p?.options) && p.options.length > 0) {
-    p.options.forEach((item: any, idx: number) => {
-      const key = String(item?.key || OPTION_KEYS[idx] || String.fromCharCode(65 + idx)).trim().toUpperCase();
+  // Hỗ trợ trường hợp JSON lưu trực tiếp là mảng [...]
+  const directArray = Array.isArray(p) ? p : (Array.isArray(p?.options) ? p.options : null);
+
+  if (directArray && directArray.length > 0) {
+    directArray.forEach((item: any, idx: number) => {
+      const key = String(item?.key || item?.id || getOptionKeyByIndex(idx)).trim().toUpperCase();
       if (typeof item === 'string') {
         const imgFromArr = Array.isArray(imagesMapOrArr)
           ? imagesMapOrArr[idx]
@@ -278,7 +315,7 @@ const parseNgheOptionPayload = (rawPayload: any): {
         }
       } else if (item && typeof item === 'object') {
         const rawImg =
-          item.image ?? item.hinh_anh ?? item.img ?? item.url ?? item.emoji ?? item.icon ??
+          item.image ?? item.src ?? item.hinh_anh ?? item.img ?? item.url ?? item.emoji ?? item.icon ??
           (Array.isArray(imagesMapOrArr) ? imagesMapOrArr[idx] : imagesMapOrArr?.[key] || imagesMapOrArr?.[key.toLowerCase()]);
         const rawTxt = item.text ?? item.label ?? item.title ?? item.content ?? item.value ?? '';
         extracted.push({
@@ -292,17 +329,25 @@ const parseNgheOptionPayload = (rawPayload: any): {
 
   if (extracted.length === 0) {
     const sourceObj = (p?.options && typeof p.options === 'object' && !Array.isArray(p.options)) ? p.options : p;
-    if (sourceObj && typeof sourceObj === 'object') {
-      OPTION_KEYS.forEach((letter, idx) => {
-        const val = sourceObj[letter] !== undefined ? sourceObj[letter] : sourceObj[letter.toLowerCase()];
-        if (val === undefined || val === null || val === '') return;
+    if (sourceObj && typeof sourceObj === 'object' && !Array.isArray(sourceObj)) {
+      const letterEntries = Object.entries(sourceObj)
+        .filter(([k, v]) => isOptionLetterKey(k) && v !== undefined && v !== null && v !== '')
+        .sort(([a], [b]) => {
+          const ua = a.trim().toUpperCase();
+          const ub = b.trim().toUpperCase();
+          return ua.length !== ub.length ? ua.length - ub.length : ua.localeCompare(ub);
+        });
+
+      letterEntries.forEach(([rawKey, val], idx) => {
+        const letter = rawKey.trim().toUpperCase();
         const extraImg = Array.isArray(imagesMapOrArr)
           ? imagesMapOrArr[idx]
           : imagesMapOrArr?.[letter] || imagesMapOrArr?.[letter.toLowerCase()];
 
         if (typeof val === 'object') {
-          const rawImg = val.image ?? val.hinh_anh ?? val.img ?? val.url ?? val.emoji ?? val.icon ?? extraImg;
-          const rawTxt = val.text ?? val.label ?? val.title ?? val.content ?? val.value ?? '';
+          const vObj: any = val;
+          const rawImg = vObj.image ?? vObj.src ?? vObj.hinh_anh ?? vObj.img ?? vObj.url ?? vObj.emoji ?? vObj.icon ?? extraImg;
+          const rawTxt = vObj.text ?? vObj.label ?? vObj.title ?? vObj.content ?? vObj.value ?? '';
           extracted.push({
             key: letter,
             text: String(rawTxt || '').trim(),
@@ -324,14 +369,21 @@ const parseNgheOptionPayload = (rawPayload: any): {
   }
 
   if (extracted.length === 0 && Array.isArray(p?.emojis) && p.emojis.length > 0) {
-    p.emojis.slice(0, OPTION_KEYS.length).forEach((em: any, idx: number) => {
+    p.emojis.forEach((em: any, idx: number) => {
       const s = cleanNullableStr(em);
-      if (s) extracted.push({ key: OPTION_KEYS[idx] || String.fromCharCode(65 + idx), text: '', image: s });
+      if (s) extracted.push({ key: getOptionKeyByIndex(idx), text: '', image: s });
     });
   } else if (extracted.length === 0 && Array.isArray(p?.images) && p.images.length > 0) {
-    p.images.slice(0, OPTION_KEYS.length).forEach((im: any, idx: number) => {
-      const s = cleanNullableStr(im);
-      if (s) extracted.push({ key: OPTION_KEYS[idx] || String.fromCharCode(65 + idx), text: '', image: s });
+    p.images.forEach((im: any, idx: number) => {
+      if (im && typeof im === 'object') {
+        const key = String(im.key || im.id || getOptionKeyByIndex(idx)).trim().toUpperCase();
+        const rawImg = cleanNullableStr(im.image ?? im.src ?? im.hinh_anh ?? im.url);
+        const rawTxt = String(im.text ?? im.label ?? '').trim();
+        if (rawImg || rawTxt) extracted.push({ key, text: rawTxt, image: rawImg || undefined });
+      } else {
+        const s = cleanNullableStr(im);
+        if (s) extracted.push({ key: getOptionKeyByIndex(idx), text: '', image: s });
+      }
     });
   }
 
@@ -352,11 +404,12 @@ const parseNgheOptionPayload = (rawPayload: any): {
 
 const normalizeChoiceAnswer = (rawAns: any, opts: NgheOptionChoice[]): string => {
   const s = String(rawAns || '').trim();
-  if (!s) return 'A';
+  if (!s) return opts[0]?.key?.toUpperCase() || 'A';
   const upper = s.toUpperCase();
   const byKey = opts.find((o) => o.key.toUpperCase() === upper);
   if (byKey) return byKey.key.toUpperCase();
-  if (/^[A-Z]\s*[.:)]/i.test(s)) return s[0].toUpperCase();
+  const prefixMatch = s.match(/^([A-Z]{1,2})\s*[.:)]/i);
+  if (prefixMatch) return prefixMatch[1].toUpperCase();
   const byMediaOrText = opts.find(
     (o) =>
       (o.image && o.image.trim() === s) ||
@@ -376,16 +429,16 @@ const parseCauHoiNN = (rows: any[]) => {
     byDang[r.dang_bai].push(r);
   });
 
-  const tracNghiem = (byDang.trac_nghiem || []).map((q, idx) => {
-    const optsObj = parseSafeJSON(q.du_lieu_phuong_an);
+  const tracNghiem: TracNghiemItem[] = (byDang.trac_nghiem || []).map((q, idx) => {
+    const parsedOpt = parseNgheOptionPayload(q.du_lieu_phuong_an);
     return {
       id: idx + 1,
       cat: q.phan_loai_phu || 'Trắc nghiệm',
       q: q.de_bai,
-      opts: Object.entries(optsObj || {})
-        .filter(([k, v]) => OPTION_KEYS.includes(k.toUpperCase()) && v !== null && v !== '')
-        .map(([k, v]) => `${k.toUpperCase()}. ${v}`),
-      ans: String(q.dap_an_chuan || '').trim().toUpperCase(),
+      opts: parsedOpt.opts,
+      hasOptionImage: parsedOpt.kind === 'abcd_image',
+      hinhAnh: cleanNullableStr(q.hinh_anh),
+      ans: normalizeChoiceAnswer(q.dap_an_chuan, parsedOpt.opts),
     };
   });
 
@@ -430,26 +483,42 @@ const parseCauHoiNN = (rows: any[]) => {
   });
 
   const hoiThoaiRows = byDang.hoi_thoai || [];
-  const hoiThoaiDang1 = hoiThoaiRows.slice(0, 4).map((q, idx) => {
-    const p = typeof q.du_lieu_phuong_an === 'string' ? JSON.parse(q.du_lieu_phuong_an) : q.du_lieu_phuong_an;
-    const promptLine = p && p.lines && p.lines[0] ? `${p.lines[0].speaker}: "${p.lines[0].text}"` : q.phan_loai_phu;
+  const hoiThoaiDang1: HoiThoaiDang1Item[] = hoiThoaiRows.slice(0, 4).map((q, idx) => {
+    const p = parseSafeJSON(q.du_lieu_phuong_an);
+    const parsedOpt = parseNgheOptionPayload(q.du_lieu_phuong_an);
+    const promptLine = p && p.lines && p.lines[0]
+      ? `${p.lines[0].speaker}: "${p.lines[0].text}" – Chọn phương án trả lời:`
+      : (q.de_bai || `${q.phan_loai_phu || 'Hội thoại'} – Chọn phương án trả lời:`);
     return {
       id: idx + 1,
       cat: q.phan_loai_phu,
-      q: `${promptLine} – Chọn câu trả lời:`,
-      opts: ((p && p.options) || []).map((o: any) => `${o.key}. ${o.text}`),
-      ans: q.dap_an_chuan,
+      q: promptLine,
+      opts: parsedOpt.opts,
+      hasOptionImage: parsedOpt.kind === 'abcd_image',
+      hinhAnh: cleanNullableStr(q.hinh_anh),
+      ans: normalizeChoiceAnswer(q.dap_an_chuan, parsedOpt.opts),
     };
   });
   const hoiThoaiDang2 = hoiThoaiRows.slice(4, 7).map((q, idx) => {
-    const p = typeof q.du_lieu_phuong_an === 'string' ? JSON.parse(q.du_lieu_phuong_an) : q.du_lieu_phuong_an;
-    const keys = ['A', 'B', 'C', 'D'];
+    const p = parseSafeJSON(q.du_lieu_phuong_an);
+    const rawLines = Array.isArray(p?.lines) ? p.lines : [];
+    const normalizedLines = rawLines.map((l: any, i: number) => ({
+      key: String(l?.key || getOptionKeyByIndex(i)).trim().toUpperCase(),
+      text: l?.speaker ? `${l.speaker}: ${l.text ?? ''}` : String(l?.text ?? l ?? ''),
+    }));
+    const rawAnsList = String(q.dap_an_chuan || '')
+      .split(',')
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+    const validAns = rawAnsList.length === normalizedLines.length && rawAnsList.every((k) => normalizedLines.some((l: any) => l.key === k))
+      ? rawAnsList
+      : normalizedLines.map((l: any) => l.key);
     return {
       id: idx + 1,
       cat: q.phan_loai_phu,
       title: q.phan_loai_phu || `Hội thoại ${idx + 1}`,
-      lines: ((p && p.lines) || []).map((l: any, i: number) => ({ key: keys[i] || String(i), text: `${l.speaker}: ${l.text}` })),
-      ans: ((p && p.lines) || []).map((_: any, i: number) => keys[i]),
+      lines: normalizedLines,
+      ans: validAns,
     };
   });
   const hoiThoaiDang3 = hoiThoaiRows.slice(7, 10).map((q, idx) => {
@@ -581,7 +650,7 @@ const TracNghiemSection: React.FC<{ data?: TracNghiemItem[] }> = ({ data = [] })
   }, [data]);
 
   const handleSubmit = () => {
-    if (!tracNghiemList.every(q => answers[q.id])) { Alert.alert('Chưa xong!', 'Chọn tất cả đáp án.'); return; }
+    if (!tracNghiemList.every(q => answers[q.id])) { Alert.alert('Chưa xong!', 'Hãy chọn phương án cho tất cả câu hỏi.'); return; }
     setSubmitted(true);
     const ok = tracNghiemList.every(q => answers[q.id] === q.ans);
     setShowResult(true);
@@ -600,24 +669,94 @@ const TracNghiemSection: React.FC<{ data?: TracNghiemItem[] }> = ({ data = [] })
 
   return (
     <View>
-      {tracNghiemList.map(q => (
-        <View key={q.id} style={styles.questionCard}>
-          <Text style={styles.catBadge}>{q.cat}</Text>
-          <Text style={styles.questionText}>Câu {q.id}: {q.q}</Text>
-          {q.opts.map(opt => {
-            const letter = opt[0];
-            const chosen = answers[q.id] === letter;
-            const isCorrect = submitted && letter === q.ans;
-            const isWrong = submitted && chosen && letter !== q.ans;
-            return (
-              <TouchableOpacity key={opt} onPress={() => !submitted && setAnswers(p => ({ ...p, [q.id]: letter }))}
-                style={[styles.optBtn, chosen && !submitted && { borderColor: THEME, backgroundColor: '#D1FAE5' }, isCorrect && { borderColor: '#059669', backgroundColor: '#D1FAE5' }, isWrong && { borderColor: '#DC2626', backgroundColor: '#FEE2E2' }]}>
-                <Text style={[styles.optText, isWrong && { color: '#DC2626', fontWeight: '700' }]}>{opt}</Text>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
-      ))}
+      {tracNghiemList.map(q => {
+        const userChoice = answers[q.id];
+        const isQuestionWrong = submitted && userChoice !== q.ans;
+        return (
+          <View key={q.id} style={styles.questionCard}>
+            {q.cat ? <Text style={styles.catBadge}>{q.cat}</Text> : null}
+            <Text style={styles.questionText}>Câu {q.id}: {q.q}</Text>
+            {q.hinhAnh ? (
+              <View style={styles.questionImageWrap}>
+                <QuestionMediaVisual value={q.hinhAnh} />
+              </View>
+            ) : null}
+            {q.hasOptionImage ? (
+              <View style={styles.imageOptionGrid}>
+                {q.opts.map(opt => {
+                  const letter = opt.key.toUpperCase();
+                  const chosen = userChoice === letter;
+                  const isCorrect = submitted && letter === q.ans;
+                  const isWrong = submitted && chosen && letter !== q.ans;
+                  return (
+                    <TouchableOpacity
+                      key={letter}
+                      activeOpacity={0.8}
+                      onPress={() => !submitted && setAnswers(p => ({ ...p, [q.id]: letter }))}
+                      style={[
+                        styles.imageOptionCard,
+                        chosen && !submitted && { borderColor: THEME, backgroundColor: '#D1FAE5' },
+                        isCorrect && { borderColor: '#059669', backgroundColor: '#D1FAE5' },
+                        isWrong && { borderColor: '#DC2626', backgroundColor: '#FEE2E2' },
+                      ]}
+                    >
+                      <View style={[
+                        styles.imageOptionBadge,
+                        chosen && !submitted && { backgroundColor: THEME },
+                        isCorrect && { backgroundColor: '#059669' },
+                        isWrong && { backgroundColor: '#DC2626' },
+                      ]}>
+                        <Text style={[
+                          styles.imageOptionBadgeText,
+                          (chosen || isCorrect || isWrong) && { color: 'white' },
+                        ]}>
+                          {letter}
+                        </Text>
+                      </View>
+                      {opt.image ? (
+                        <QuestionMediaVisual
+                          value={opt.image}
+                          imageStyle={styles.optionImageThumb}
+                          emojiStyle={styles.optionEmojiThumb}
+                        />
+                      ) : null}
+                      {opt.text ? (
+                        <Text style={[styles.imageOptionLabel, isWrong && { color: '#DC2626', fontWeight: '700' }]}>
+                          {opt.text}
+                        </Text>
+                      ) : null}
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            ) : (
+              q.opts.map(opt => {
+                const letter = opt.key.toUpperCase();
+                const chosen = userChoice === letter;
+                const isCorrect = submitted && letter === q.ans;
+                const isWrong = submitted && chosen && letter !== q.ans;
+                return (
+                  <TouchableOpacity
+                    key={letter}
+                    onPress={() => !submitted && setAnswers(p => ({ ...p, [q.id]: letter }))}
+                    style={[
+                      styles.optBtn,
+                      chosen && !submitted && { borderColor: THEME, backgroundColor: '#D1FAE5' },
+                      isCorrect && { borderColor: '#059669', backgroundColor: '#D1FAE5' },
+                      isWrong && { borderColor: '#DC2626', backgroundColor: '#FEE2E2' },
+                    ]}
+                  >
+                    <Text style={[styles.optText, isWrong && { color: '#DC2626', fontWeight: '700' }]}>
+                      {letter}. {opt.text}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })
+            )}
+            {isQuestionWrong ? <Text style={styles.correctHint}>✓ Đáp án đúng: {q.ans}</Text> : null}
+          </View>
+        );
+      })}
       {showResult && <ResultBanner correct={allCorrect} onRetry={() => { setSubmitted(false); setShowResult(false); setAnswers({}); }} />}
       {!showResult && (
         <TouchableOpacity style={[styles.submitBtn, { backgroundColor: THEME }]} onPress={handleSubmit}>
@@ -1256,25 +1395,95 @@ const HoiThoaiDang1: React.FC<{ data?: HoiThoaiDang1Item[] }> = ({ data = [] }) 
 
   return (
     <View>
-      <Text style={styles.sectionSubTitle}>📌 Dạng 1: Hội thoại trắc nghiệm</Text>
-      {list.map(q => (
-        <View key={q.id} style={styles.questionCard}>
-          {q.cat ? <Text style={styles.catBadge}>🏷️ {q.cat}</Text> : null}
-          <Text style={styles.questionText}>💬 {q.q}</Text>
-          {q.opts.map(opt => {
-            const letter = opt[0];
-            const chosen = answers[q.id] === letter;
-            const correct = submitted && letter === q.ans;
-            const wrong = submitted && chosen && letter !== q.ans;
-            return (
-              <TouchableOpacity key={opt} onPress={() => !submitted && setAnswers(p => ({ ...p, [q.id]: letter }))}
-                style={[styles.optBtn, chosen && !submitted && { borderColor: THEME, backgroundColor: '#D1FAE5' }, correct && { borderColor: '#059669', backgroundColor: '#D1FAE5' }, wrong && { borderColor: '#DC2626', backgroundColor: '#FEE2E2' }]}>
-                <Text style={[styles.optText, wrong && { color: '#DC2626', fontWeight: '700' }]}>{opt}</Text>
-              </TouchableOpacity>
-            );
-          })}
-        </View>
-      ))}
+      <Text style={styles.sectionSubTitle}>📌 Dạng 1: Hội thoại – Chọn phương án</Text>
+      {list.map(q => {
+        const userChoice = answers[q.id];
+        const isQuestionWrong = submitted && userChoice !== q.ans;
+        return (
+          <View key={q.id} style={styles.questionCard}>
+            {q.cat ? <Text style={styles.catBadge}>🏷️ {q.cat}</Text> : null}
+            <Text style={styles.questionText}>💬 {q.q}</Text>
+            {q.hinhAnh ? (
+              <View style={styles.questionImageWrap}>
+                <QuestionMediaVisual value={q.hinhAnh} />
+              </View>
+            ) : null}
+            {q.hasOptionImage ? (
+              <View style={styles.imageOptionGrid}>
+                {q.opts.map(opt => {
+                  const letter = opt.key.toUpperCase();
+                  const chosen = userChoice === letter;
+                  const correct = submitted && letter === q.ans;
+                  const wrong = submitted && chosen && letter !== q.ans;
+                  return (
+                    <TouchableOpacity
+                      key={letter}
+                      activeOpacity={0.8}
+                      onPress={() => !submitted && setAnswers(p => ({ ...p, [q.id]: letter }))}
+                      style={[
+                        styles.imageOptionCard,
+                        chosen && !submitted && { borderColor: THEME, backgroundColor: '#D1FAE5' },
+                        correct && { borderColor: '#059669', backgroundColor: '#D1FAE5' },
+                        wrong && { borderColor: '#DC2626', backgroundColor: '#FEE2E2' },
+                      ]}
+                    >
+                      <View style={[
+                        styles.imageOptionBadge,
+                        chosen && !submitted && { backgroundColor: THEME },
+                        correct && { backgroundColor: '#059669' },
+                        wrong && { backgroundColor: '#DC2626' },
+                      ]}>
+                        <Text style={[
+                          styles.imageOptionBadgeText,
+                          (chosen || correct || wrong) && { color: 'white' },
+                        ]}>
+                          {letter}
+                        </Text>
+                      </View>
+                      {opt.image ? (
+                        <QuestionMediaVisual
+                          value={opt.image}
+                          imageStyle={styles.optionImageThumb}
+                          emojiStyle={styles.optionEmojiThumb}
+                        />
+                      ) : null}
+                      {opt.text ? (
+                        <Text style={[styles.imageOptionLabel, wrong && { color: '#DC2626', fontWeight: '700' }]}>
+                          {opt.text}
+                        </Text>
+                      ) : null}
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            ) : (
+              q.opts.map(opt => {
+                const letter = opt.key.toUpperCase();
+                const chosen = userChoice === letter;
+                const correct = submitted && letter === q.ans;
+                const wrong = submitted && chosen && letter !== q.ans;
+                return (
+                  <TouchableOpacity
+                    key={letter}
+                    onPress={() => !submitted && setAnswers(p => ({ ...p, [q.id]: letter }))}
+                    style={[
+                      styles.optBtn,
+                      chosen && !submitted && { borderColor: THEME, backgroundColor: '#D1FAE5' },
+                      correct && { borderColor: '#059669', backgroundColor: '#D1FAE5' },
+                      wrong && { borderColor: '#DC2626', backgroundColor: '#FEE2E2' },
+                    ]}
+                  >
+                    <Text style={[styles.optText, wrong && { color: '#DC2626', fontWeight: '700' }]}>
+                      {letter}. {opt.text}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })
+            )}
+            {isQuestionWrong ? <Text style={styles.correctHint}>✓ Đáp án đúng: {q.ans}</Text> : null}
+          </View>
+        );
+      })}
       {showResult && <ResultBanner correct={allCorrect} onRetry={() => { setSubmitted(false); setShowResult(false); setAnswers({}); }} />}
       {!showResult && (
         <TouchableOpacity style={[styles.submitBtn, { backgroundColor: THEME }]} onPress={handleSubmit}>
@@ -1320,7 +1529,7 @@ const HoiThoaiDang2: React.FC<{ data?: HoiThoaiDang2Item[] }> = ({ data = [] }) 
 
   const handleSubmit = () => {
     setSubmitted(true);
-    const ok = list.every(d => (orders[d.id] || []).join('') === d.ans.join(''));
+    const ok = list.every(d => (orders[d.id] || []).join('|') === d.ans.join('|'));
     setShowResult(true);
     if (!ok) setTimeout(() => {
       setSubmitted(false); setShowResult(false);
@@ -1328,7 +1537,7 @@ const HoiThoaiDang2: React.FC<{ data?: HoiThoaiDang2Item[] }> = ({ data = [] }) 
     }, 120000);
   };
 
-  const allCorrect = submitted && list.every(d => (orders[d.id] || []).join('') === d.ans.join(''));
+  const allCorrect = submitted && list.every(d => (orders[d.id] || []).join('|') === d.ans.join('|'));
 
   if (list.length === 0) {
     return (
@@ -1343,7 +1552,7 @@ const HoiThoaiDang2: React.FC<{ data?: HoiThoaiDang2Item[] }> = ({ data = [] }) 
       <Text style={styles.sectionSubTitle}>📌 Dạng 2: Sắp xếp hội thoại (↑↓ để xếp)</Text>
       {list.map(d => {
         const currentOrder = orders[d.id] || d.lines.map(l => l.key);
-        const correct = submitted && currentOrder.join('') === d.ans.join('');
+        const correct = submitted && currentOrder.join('|') === d.ans.join('|');
         const wrong = submitted && !correct;
         return (
           <View key={d.id} style={styles.questionCard}>
