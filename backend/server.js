@@ -178,29 +178,50 @@ app.post('/api/user-role', (req, res) => {
 // (chuong_trinh, lop_hoc, ky_nang)
 // ============================================================
 
-// 9. API lấy tên lớp trong bảng chuong_trinh
+// 9. API lấy danh sách lớp từ bảng lop_hoc kết hợp chuong_trinh
 app.get('/api/classes', (req, res) => {
-  // Dùng DISTINCT để tránh lặp lại các dòng có cùng lớp (1, 2, 3)
-  const sql = 'SELECT DISTINCT lop FROM chuong_trinh WHERE lop IN (1, 2, 3) ORDER BY lop ASC';
+  const sql = `
+    SELECT 
+      lh.id AS lop,
+      lh.ten_lop,
+      ct.id_chuong_trinh,
+      ct.ten_chuong_trinh,
+      ct.mo_ta,
+      ct.anh_bia
+    FROM lop_hoc lh
+    LEFT JOIN chuong_trinh ct 
+      ON ct.lop = lh.id AND (ct.doi_tuong = 'hoc_sinh_tieu_hoc' OR ct.doi_tuong IS NULL) AND ct.trang_thai = 1
+    ORDER BY lh.id ASC
+  `;
 
   db.query(sql, (err, results) => {
     if (err || !results || results.length === 0) {
-      return res.json([{ lop: 1 }, { lop: 2 }, { lop: 3 }]);
+      return res.json([
+        { lop: 1, ten_lop: 'Lớp 1' },
+        { lop: 2, ten_lop: 'Lớp 2' },
+        { lop: 3, ten_lop: 'Lớp 3' },
+      ]);
     }
     res.json(results);
   });
 });
 
-// 10. API lấy tên chương trình dựa trên lớp
+// 10. API lấy thông tin chương trình dựa trên lớp (kèm anh_bia từ Admin)
 app.get('/api/program-name', (req, res) => {
   const lop = req.query.lop;
   const lopNum = parseInt(String(lop || '1').replace(/\D/g, ''), 10) || 1;
 
-  const sql = "SELECT ten_chuong_trinh FROM chuong_trinh WHERE lop = ? AND (doi_tuong = 'hoc_sinh_tieu_hoc' OR doi_tuong IS NULL) LIMIT 1";
+  const sql = `
+    SELECT id_chuong_trinh, ten_chuong_trinh, mo_ta, anh_bia, lop, trang_thai
+    FROM chuong_trinh
+    WHERE lop = ? AND (doi_tuong = 'hoc_sinh_tieu_hoc' OR doi_tuong IS NULL) AND trang_thai = 1
+    ORDER BY thu_tu ASC, id_chuong_trinh ASC
+    LIMIT 1
+  `;
 
   db.query(sql, [lopNum], (err, results) => {
     if (err || !results || results.length === 0) {
-      return res.json([{ ten_chuong_trinh: `Tiếng Việt lớp ${lopNum} - Kết nối tri thức với cuộc sống` }]);
+      return res.json([{ ten_chuong_trinh: `Tiếng Việt lớp ${lopNum} - Kết nối tri thức với cuộc sống`, anh_bia: null }]);
     }
     res.json(results);
   });
@@ -220,9 +241,11 @@ app.get('/api/skills', (req, res) => {
       ky_nang.icon,
       ky_nang.lop,
       ky_nang.url_link,
-      chuong_trinh.ten_chuong_trinh
+      chuong_trinh.ten_chuong_trinh,
+      chuong_trinh.anh_bia AS anh_bia_chuong_trinh,
+      chuong_trinh.mo_ta AS mo_ta_chuong_trinh
     FROM ky_nang
-    LEFT JOIN chuong_trinh ON ky_nang.lop = chuong_trinh.lop AND chuong_trinh.doi_tuong = 'hoc_sinh_tieu_hoc'
+    LEFT JOIN chuong_trinh ON ky_nang.lop = chuong_trinh.lop AND chuong_trinh.doi_tuong = 'hoc_sinh_tieu_hoc' AND chuong_trinh.trang_thai = 1
   `;
   const params = [];
 
@@ -254,9 +277,11 @@ app.get('/api/skills-by-class', (req, res) => {
       ky_nang.icon,
       ky_nang.lop,
       ky_nang.url_link,
-      chuong_trinh.ten_chuong_trinh
+      chuong_trinh.ten_chuong_trinh,
+      chuong_trinh.anh_bia AS anh_bia_chuong_trinh,
+      chuong_trinh.mo_ta AS mo_ta_chuong_trinh
     FROM ky_nang
-    LEFT JOIN chuong_trinh ON ky_nang.lop = chuong_trinh.lop AND chuong_trinh.doi_tuong = 'hoc_sinh_tieu_hoc'
+    LEFT JOIN chuong_trinh ON ky_nang.lop = chuong_trinh.lop AND chuong_trinh.doi_tuong = 'hoc_sinh_tieu_hoc' AND chuong_trinh.trang_thai = 1
     WHERE ky_nang.lop = ?
     ORDER BY ky_nang.id_ky_nang ASC
   `;
@@ -265,6 +290,22 @@ app.get('/api/skills-by-class', (req, res) => {
       console.error('Lỗi SQL:', err);
       return res.status(500).json({ error: err.message });
     }
+    res.json(results);
+  });
+});
+
+// API lấy danh sách phần học theo lớp (bảng phan_hoc)
+app.get('/api/phan-hoc', (req, res) => {
+  const { lop_id } = req.query;
+  let sql = 'SELECT id, lop_id, so_phan, ten_phan, mo_ta FROM phan_hoc';
+  const params = [];
+  if (lop_id) {
+    sql += ' WHERE lop_id = ?';
+    params.push(lop_id);
+  }
+  sql += ' ORDER BY so_phan ASC, id ASC';
+  db.query(sql, params, (err, results) => {
+    if (err) return res.status(500).json({ error: err.message });
     res.json(results);
   });
 });
@@ -424,6 +465,63 @@ app.get('/api/ket-qua-chinh-ta-hs', (req, res) => {
     if (err) {
       return res.status(500).json({ error: err.message });
     }
+    res.json(results);
+  });
+});
+
+// Lưu và lấy yêu cầu OCR (bảng yeu_cau_ocr)
+app.post('/api/yeu-cau-ocr', (req, res) => {
+  const {
+    nguoi_dung_id = 1,
+    loai_doi_tuong = 'hoc_sinh',
+    duong_dan_anh = '',
+    ten_file_goc = null,
+    kich_thuoc_anh = null,
+    van_ban_nhan = null,
+    do_chinh_xac = null,
+    ngon_ngu_nhan = 'vi',
+    am_thanh_tts = null,
+    trang_thai = 'hoan_thanh',
+  } = req.body || {};
+
+  const sql = `
+    INSERT INTO yeu_cau_ocr (
+      nguoi_dung_id, loai_doi_tuong, duong_dan_anh, ten_file_goc, kich_thuoc_anh,
+      van_ban_nhan, do_chinh_xac, ngon_ngu_nhan, am_thanh_tts, trang_thai, ngay_tao, ngay_hoan_thanh
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
+  `;
+  db.query(
+    sql,
+    [
+      nguoi_dung_id,
+      loai_doi_tuong,
+      duong_dan_anh,
+      ten_file_goc,
+      kich_thuoc_anh,
+      van_ban_nhan,
+      do_chinh_xac,
+      ngon_ngu_nhan,
+      am_thanh_tts,
+      trang_thai,
+    ],
+    (err, results) => {
+      if (err) return res.status(500).json({ error: err.message });
+      res.json({ message: 'Lưu yêu cầu OCR thành công!', id: results.insertId });
+    }
+  );
+});
+
+app.get('/api/yeu-cau-ocr', (req, res) => {
+  const { nguoi_dung_id } = req.query;
+  let sql = 'SELECT * FROM yeu_cau_ocr WHERE 1=1';
+  const params = [];
+  if (nguoi_dung_id) {
+    sql += ' AND nguoi_dung_id = ?';
+    params.push(nguoi_dung_id);
+  }
+  sql += ' ORDER BY ngay_tao DESC';
+  db.query(sql, params, (err, results) => {
+    if (err) return res.status(500).json({ error: err.message });
     res.json(results);
   });
 });
@@ -633,30 +731,43 @@ app.get('/api/am-thanh-bai-doc', (req, res) => {
 
 // Danh sách tuần học lớp 1
 app.get('/api/tuan-hoc-lop-1', (req, res) => {
-  const sql = 'SELECT id, so_tuan, ten_tuan, hinh_anh, thu_tu FROM tuan_hoc_lop1 ORDER BY so_tuan ASC';
+  const sql = 'SELECT id, so_tuan, ten_tuan, hinh_anh, thu_tu FROM tuan_hoc_lop1 ORDER BY thu_tu ASC, so_tuan ASC, id ASC';
   db.query(sql, (err, results) => {
     if (err) return res.status(500).json({ error: err.message });
     res.json(results);
   });
 });
 
-// Danh sách bài học lớp 1 theo tuần
+// Danh sách bài học lớp 1 theo tuần (hỗ trợ lọc theo tuan_id, so_tuan, hoặc id)
 app.get('/api/baihoc-lop1', (req, res) => {
-  const { tuan_id } = req.query;
-  let sql = 'SELECT id, tuan_id, ten_bai_hoc, hinh_anh_bai, thu_tu FROM bai_hoc_lop1_phan1';
+  const { tuan_id, so_tuan, id } = req.query;
+  let sql = `
+    SELECT bh.id, bh.tuan_id, bh.ten_bai_hoc, bh.hinh_anh_bai, bh.thu_tu, th.so_tuan, th.ten_tuan
+    FROM bai_hoc_lop1_phan1 bh
+    LEFT JOIN tuan_hoc_lop1 th ON bh.tuan_id = th.id
+    WHERE 1=1
+  `;
   const params = [];
+  if (id) {
+    sql += ' AND bh.id = ?';
+    params.push(id);
+  }
   if (tuan_id) {
-    sql += ' WHERE tuan_id = ?';
+    sql += ' AND bh.tuan_id = ?';
     params.push(tuan_id);
   }
-  sql += ' ORDER BY thu_tu ASC';
+  if (so_tuan) {
+    sql += ' AND th.so_tuan = ?';
+    params.push(so_tuan);
+  }
+  sql += ' ORDER BY bh.thu_tu ASC, bh.id ASC';
   db.query(sql, params, (err, results) => {
     if (err) return res.status(500).json({ error: err.message });
     res.json(results);
   });
 });
 
-// Danh sách chữ/âm/vần của bài học
+// Danh sách chữ/âm/vần của bài học (kèm luôn danh sách am_thanh_chu_am từ Admin)
 app.get('/api/chu-am-van', (req, res) => {
   const { bai_hoc_id } = req.query;
   let sql = `
@@ -668,10 +779,30 @@ app.get('/api/chu-am-van', (req, res) => {
     sql += ' WHERE bai_hoc_id = ?';
     params.push(bai_hoc_id);
   }
-  sql += ' ORDER BY thu_tu ASC';
+  sql += ' ORDER BY thu_tu ASC, id ASC';
   db.query(sql, params, (err, results) => {
     if (err) return res.status(500).json({ error: err.message });
-    res.json(results);
+    if (!results || results.length === 0) return res.json([]);
+
+    const ids = results.map((r) => r.id);
+    db.query(
+      'SELECT id, chu_am_id, loai_am, ma_key, duong_dan, thu_tu FROM am_thanh_chu_am WHERE chu_am_id IN (?) ORDER BY thu_tu ASC, id ASC',
+      [ids],
+      (audioErr, audioRows) => {
+        if (audioErr || !audioRows) return res.json(results);
+        const byChuAm = {};
+        audioRows.forEach((a) => {
+          if (!byChuAm[a.chu_am_id]) byChuAm[a.chu_am_id] = [];
+          byChuAm[a.chu_am_id].push(a);
+        });
+        const merged = results.map((r) => ({
+          ...r,
+          am_thanh_list: byChuAm[r.id] || [],
+          duong_dan_am_thanh: (byChuAm[r.id] && byChuAm[r.id][0] && byChuAm[r.id][0].duong_dan) || null,
+        }));
+        res.json(merged);
+      }
+    );
   });
 });
 
@@ -1589,7 +1720,7 @@ const kyNangNNRoutes = require('./kyNangNN');
 app.use('/api/nn', kyNangNNRoutes);
 
 // Khởi chạy server tại cổng 5000
-const PORT = 5000;
+const PORT = process.env.PORT || 5000;
 app.listen(PORT, '0.0.0.0', () => {
   console.log(`🚀 Server backend đang chạy tại http://localhost:${PORT}`);
 });

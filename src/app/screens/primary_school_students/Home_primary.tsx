@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
+import { useFocusEffect } from "@react-navigation/native";
+import { useCallback, useEffect, useState } from "react";
 import {
   Alert,
   Dimensions,
+  Image,
   ImageBackground,
   ScrollView,
   StyleSheet,
@@ -14,6 +16,12 @@ import { SafeAreaView } from "react-native-safe-area-context";
 
 import Footer from "../Footer";
 import Header from "./Header";
+import {
+  cleanDbString,
+  fetchWithRegion,
+  isImagePathOrUrl,
+  resolveAdminImageUri,
+} from "./primaryMediaUtils";
 
 import { API_ENDPOINTS } from "@/config/api";
 
@@ -21,7 +29,9 @@ const { width } = Dimensions.get("window");
 
 interface ClassInfo {
   lop: number | string;
+  ten_lop?: string;
   ten_chuong_trinh?: string;
+  anh_bia?: string | null;
 }
 
 interface Feature {
@@ -32,9 +42,32 @@ interface Feature {
   icon: string;
   lop: number;
   ten_chuong_trinh?: string;
+  anh_bia_chuong_trinh?: string | null;
   bgColor?: string;
   url_link?: string;
 }
+
+const getFallbackSkillEmoji = (ma?: string, ten?: string, rawIcon?: string): string => {
+  const cleanIcon = cleanDbString(rawIcon);
+  if (cleanIcon && !cleanIcon.includes("?")) return cleanIcon;
+  const key = `${ma || ""} ${ten || ""}`.toLowerCase();
+  if (key.includes("doc") || key.includes("đọc")) return "📖";
+  if (key.includes("viet") || key.includes("viết")) return "✍️";
+  if (key.includes("cta") || key.includes("chính tả")) return "📝";
+  if (key.includes("ontap") || key.includes("ôn tập")) return "📚";
+  return "🌟";
+};
+
+const inferSkillRoute = (item: Partial<Feature>, lopNum: number): string => {
+  const explicit = cleanDbString(item.url_link);
+  if (explicit) return explicit;
+  const key = `${item.ma_ky_nang || ""} ${item.ten_ky_nang || ""}`.toLowerCase();
+  const clampedLop = [1, 2, 3].includes(lopNum) ? lopNum : 1;
+  if (key.includes("doc") || key.includes("đọc")) return `PracticeReadingClass${clampedLop}`;
+  if (key.includes("cta") || key.includes("chính tả")) return `SkillsSpellingClass${clampedLop}Students`;
+  if (key.includes("viet") || key.includes("viết")) return `WritingPracticeClass${clampedLop}`;
+  return "";
+};
 
 const BG_COLORS = ["#E0F7FA", "#FFF3E0", "#E8F5E9", "#E0F2FE", "#CCCCFF"];
 
@@ -209,6 +242,7 @@ const HomePrimary = ({ navigation, route }: any) => {
   const [ten_chuong_trinh, setProgramName] = useState<string>(
     route?.params?.ten_chuong_trinh || DEFAULT_PROGRAMS[initialLop]
   );
+  const [programBannerUri, setProgramBannerUri] = useState<string | null>(null);
   const [features, setFeatures] = useState<Feature[]>(
     DEFAULT_SKILLS_BY_CLASS[initialLop] || DEFAULT_SKILLS_BY_CLASS[1]
   );
@@ -227,76 +261,92 @@ const HomePrimary = ({ navigation, route }: any) => {
     }
   }, [route?.params]);
 
-  // 1. Lấy danh sách lớp khi mở màn hình
-  useEffect(() => {
-    const fetchClasses = async () => {
-      try {
-        const response = await fetch(API_ENDPOINTS.GET_CLASSES, {
-          headers: {
-            Accept: "application/json",
-          },
-        });
-
-        if (!response.ok) return;
-
-        const data = await response.json();
-        if (Array.isArray(data) && data.length > 0) {
-          const parsedClasses = data.map((item: any, idx: number) => ({
-            lop: getLopNumber(item.lop ?? item ?? idx + 1),
-          }));
-          setClasses(parsedClasses);
-        }
-      } catch (error) {
-        console.log("Dùng danh sách lớp mặc định [1, 2, 3]");
+  // 1. Tải danh sách lớp từ bảng lop_hoc + chuong_trinh (tự động làm mới khi quay lại màn hình)
+  const loadClassesFromDb = useCallback(async () => {
+    try {
+      const response = await fetchWithRegion(API_ENDPOINTS.GET_CLASSES);
+      if (!response.ok) return;
+      const data = await response.json();
+      if (Array.isArray(data) && data.length > 0) {
+        const parsedClasses: ClassInfo[] = data.map((item: any, idx: number) => ({
+          lop: getLopNumber(item.lop ?? item.id ?? item ?? idx + 1),
+          ten_lop: cleanDbString(item.ten_lop) || undefined,
+          ten_chuong_trinh: cleanDbString(item.ten_chuong_trinh) || undefined,
+          anh_bia: cleanDbString(item.anh_bia),
+        }));
+        setClasses(parsedClasses);
       }
-    };
-
-    fetchClasses();
+    } catch {
+      console.log("Dùng danh sách lớp mặc định [1, 2, 3]");
+    }
   }, []);
 
-  // 2. Tự động lấy danh sách kỹ năng & chương trình khi selectedClass thay đổi
-  useEffect(() => {
-    const lopNumber = getLopNumber(selectedClass);
+  // 2. Tải chương trình (chuong_trinh) & danh sách kỹ năng (ky_nang) theo lớp đang chọn
+  const loadClassProgramAndSkills = useCallback(async (clsLabel: string) => {
+    const lopNumber = getLopNumber(clsLabel);
 
-    // Cập nhật ngay lập tức giao diện với dữ liệu chuẩn theo hình 2 & 3
-    setProgramName(DEFAULT_PROGRAMS[lopNumber] || `Tiếng Việt lớp ${lopNumber} - Kết nối tri thức với cuộc sống`);
-    setFeatures(DEFAULT_SKILLS_BY_CLASS[lopNumber] || DEFAULT_SKILLS_BY_CLASS[1]);
+    setProgramName(
+      DEFAULT_PROGRAMS[lopNumber] ||
+        `Tiếng Việt lớp ${lopNumber} - Kết nối tri thức với cuộc sống`
+    );
+    setProgramBannerUri(null);
+    setFeatures(DEFAULT_SKILLS_BY_CLASS[lopNumber] || []);
 
-    const fetchSkillsData = async () => {
-      const url = `${API_ENDPOINTS.GET_SKILLS_BY_CLASS}?lop=${lopNumber}`;
-      console.log("👉 Đang gọi API kỹ năng:", url);
+    try {
+      const [progRes, skillRes] = await Promise.all([
+        fetchWithRegion(`${API_ENDPOINTS.GET_PROGRAM_NAME}?lop=${lopNumber}`).catch(() => null),
+        fetchWithRegion(`${API_ENDPOINTS.GET_SKILLS_BY_CLASS}?lop=${lopNumber}`).catch(() => null),
+      ]);
 
-      try {
-        const response = await fetch(url, {
-          headers: {
-            Accept: "application/json",
-            "Content-Type": "application/json",
-          },
-        });
-
-        if (!response.ok) return;
-
-        const rawText = await response.text();
-        if (rawText.trim().startsWith("<")) return;
-
-        const data: Feature[] = JSON.parse(rawText);
-
-        if (Array.isArray(data) && data.length > 0) {
-          const programTitle = data[0]?.ten_chuong_trinh || DEFAULT_PROGRAMS[lopNumber];
-          setProgramName(programTitle);
-          const formattedFeatures = data.map((item, index) => ({
-            ...item,
-            bgColor: BG_COLORS[index % BG_COLORS.length],
-          }));
-          setFeatures(formattedFeatures);
+      if (progRes && progRes.ok) {
+        const progData = await progRes.json();
+        const progRow = Array.isArray(progData) ? progData[0] : progData;
+        if (progRow?.ten_chuong_trinh) {
+          setProgramName(progRow.ten_chuong_trinh);
         }
-      } catch (error) {
-        console.log("Sử dụng dữ liệu offline lớp:", lopNumber);
+        const resolvedBanner = resolveAdminImageUri(progRow?.anh_bia);
+        setProgramBannerUri(resolvedBanner);
       }
-    };
 
-    fetchSkillsData();
-  }, [selectedClass]);
+      if (skillRes && skillRes.ok) {
+        const rawText = await skillRes.text();
+        if (!rawText.trim().startsWith("<")) {
+          const data: Feature[] = JSON.parse(rawText);
+          if (Array.isArray(data) && data.length > 0) {
+            if (data[0]?.ten_chuong_trinh) {
+              setProgramName(data[0].ten_chuong_trinh);
+            }
+            if (data[0]?.anh_bia_chuong_trinh) {
+              setProgramBannerUri(resolveAdminImageUri(data[0].anh_bia_chuong_trinh));
+            }
+            const formattedFeatures = data.map((item, index) => ({
+              ...item,
+              url_link: inferSkillRoute(item, lopNumber),
+              bgColor: BG_COLORS[index % BG_COLORS.length],
+            }));
+            setFeatures(formattedFeatures);
+          }
+        }
+      }
+    } catch {
+      console.log("Sử dụng dữ liệu offline lớp:", lopNumber);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadClassesFromDb();
+  }, [loadClassesFromDb]);
+
+  useEffect(() => {
+    loadClassProgramAndSkills(selectedClass);
+  }, [selectedClass, loadClassProgramAndSkills]);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadClassesFromDb();
+      loadClassProgramAndSkills(selectedClass);
+    }, [selectedClass, loadClassesFromDb, loadClassProgramAndSkills])
+  );
 
   const handleNavigate = (url?: string, tenKyNang?: string) => {
     if (!url) {
@@ -335,12 +385,17 @@ const HomePrimary = ({ navigation, route }: any) => {
         }
       />
 
-      {/* Banner Chương trình */}
+      {/* Banner Chương trình (giữ ảnh anh_bia từ Admin nếu có, mặc định dùng banner chuẩn) */}
       <View style={styles.bannerContainer}>
         <ImageBackground
-          source={require("../../../../assets/images/banner-chuong-trinh.png")}
+          source={
+            programBannerUri
+              ? { uri: programBannerUri }
+              : require("../../../../assets/images/banner-chuong-trinh.png")
+          }
           style={styles.bannerBackground}
-          resizeMode="contain"
+          resizeMode={programBannerUri ? "cover" : "contain"}
+          onError={() => setProgramBannerUri(null)}
         >
           <View style={styles.bannerTextContainer}>
             <Text style={styles.bannerTitle}>CHƯƠNG TRÌNH</Text>
@@ -375,9 +430,21 @@ const HomePrimary = ({ navigation, route }: any) => {
                 activeOpacity={0.8}
               >
                 <View style={styles.emojiContainer}>
-                  <Text style={styles.featureEmoji}>
-                    {feature.icon || "🌟"}
-                  </Text>
+                  {isImagePathOrUrl(feature.icon) && resolveAdminImageUri(feature.icon) ? (
+                    <Image
+                      source={{ uri: resolveAdminImageUri(feature.icon)! }}
+                      style={{ width: 40, height: 40 }}
+                      resizeMode="contain"
+                    />
+                  ) : (
+                    <Text style={styles.featureEmoji}>
+                      {getFallbackSkillEmoji(
+                        feature.ma_ky_nang,
+                        feature.ten_ky_nang,
+                        feature.icon
+                      )}
+                    </Text>
+                  )}
                 </View>
                 <Text style={styles.featureTitle}>{feature.ten_ky_nang}</Text>
                 <Text style={styles.featureDesc}>{feature.mo_ta}</Text>

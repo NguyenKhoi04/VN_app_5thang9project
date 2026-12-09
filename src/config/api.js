@@ -1,10 +1,32 @@
 // src/config/api.js
-export const BASE_URL = process.env.EXPO_PUBLIC_API_URL || 'http://localhost:5000';
+import Constants from 'expo-constants';
+import { Platform } from 'react-native';
 
-// LƯU Ý ĐỔI IP:
-// - Máy ảo Android: dùng 'http://10.0.2.2:5000'
-// - Máy thật (qua Wi-Fi): dùng 'http://<IP_MAY_TINH>:5000' (ví dụ: 'http://192.168.1.15:5000')
-// - Máy ảo iOS hoặc Web: dùng 'http://localhost:5000'
+const resolveDynamicBaseUrl = () => {
+  // 1. Trên môi trường Web trình duyệt máy tính: nếu đang chạy trên localhost/127.0.0.1 thì ưu tiên cùng hostname cổng 5000
+  if (Platform.OS === 'web' && typeof window !== 'undefined' && window.location?.hostname) {
+    const host = window.location.hostname;
+    if (host === 'localhost' || host === '127.0.0.1' || /^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+      return `http://${host}:5000`;
+    }
+  }
+
+  // 2. Tự động nhận diện IP mạng LAN hiện tại của máy chạy Expo Metro Bundler (khi đổi Wi-Fi vẫn không bị lỗi)
+  const hostUri =
+    Constants.expoConfig?.hostUri ||
+    Constants.manifest2?.extra?.expoGo?.debuggerHost ||
+    Constants.manifest?.debuggerHost ||
+    '';
+  const metroHost = String(hostUri).split(':')[0].trim();
+  if (metroHost && /^\d+\.\d+\.\d+\.\d+$/.test(metroHost)) {
+    return `http://${metroHost}:5000`;
+  }
+
+  // 3. Fallback về biến môi trường hoặc localhost
+  return process.env.EXPO_PUBLIC_API_URL || 'http://localhost:5000';
+};
+
+export const BASE_URL = resolveDynamicBaseUrl();
 
 export const API_ENDPOINTS = {
   // Trạng thái server
@@ -17,17 +39,20 @@ export const API_ENDPOINTS = {
   GET_USER_INFO: `${BASE_URL}/api/user-info`,
   SAVE_USER_ROLE: `${BASE_URL}/api/user-role`,
 
-  // Chương trình & Kỹ năng (chuong_trinh, ky_nang, lop_hoc)
+  // Chương trình, Lớp, Phần học & Kỹ năng (chuong_trinh, ky_nang, lop_hoc, phan_hoc)
   GET_CLASSES: `${BASE_URL}/api/classes`,
   GET_PROGRAM_NAME: `${BASE_URL}/api/program-name`,
   GET_SKILLS: `${BASE_URL}/api/skills`,
   GET_SKILLS_BY_CLASS: `${BASE_URL}/api/skills-by-class`,
+  GET_PHAN_HOC: `${BASE_URL}/api/phan-hoc`,
   GET_DATA: `${BASE_URL}/api/data`,
 
-  // Luyện chính tả học sinh (bai_chinh_ta_hs, ket_qua_chinh_ta_hs)
+  // Luyện chính tả học sinh (bai_chinh_ta_hs, ket_qua_chinh_ta_hs, yeu_cau_ocr)
   GET_CHINH_TA_HS: `${BASE_URL}/api/chinh-ta-hs`,
   SAVE_KET_QUA_CHINH_TA_HS: `${BASE_URL}/api/ket-qua-chinh-ta-hs`,
   GET_KET_QUA_CHINH_TA_HS: `${BASE_URL}/api/ket-qua-chinh-ta-hs`,
+  SAVE_YEU_CAU_OCR: `${BASE_URL}/api/yeu-cau-ocr`,
+  GET_YEU_CAU_OCR: `${BASE_URL}/api/yeu-cau-ocr`,
 
   // Luyện đọc học sinh (bai_doc, doan_van, tu_kho, cau_hoi_bai_doc, am_thanh_bai_doc, chu_de)
   GET_CHU_DE: `${BASE_URL}/api/chu-de`,

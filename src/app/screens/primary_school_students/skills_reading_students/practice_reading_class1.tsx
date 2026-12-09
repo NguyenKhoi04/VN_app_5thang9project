@@ -1,41 +1,89 @@
-//Danh mục đọc
+// Danh mục Tập đọc Lớp 1 — Đồng bộ động từ CSDL:
+// - phan_hoc (Phần 1: Đọc âm, từ, câu | Phần 2: Đoạn văn)
+// - tuan_hoc_lop1 (Danh sách tuần + hình ảnh từ Admin)
+// - chu_de (Danh sách chủ đề Lớp 1 + hình ảnh từ Admin)
+// - bai_doc (Các bài đọc thêm chưa gắn chủ đề nếu có)
 
-import { useEffect, useState } from "react";
+import { API_ENDPOINTS } from "@/config/api";
+import { useFocusEffect } from "@react-navigation/native";
+import React, { useCallback, useEffect, useState } from "react";
 import {
-  Alert,
+  ActivityIndicator,
   Dimensions,
   Image,
   ImageBackground,
-
   ScrollView,
   StyleSheet,
   Text,
   TouchableOpacity,
   View,
 } from "react-native";
-
 import { SafeAreaView } from "react-native-safe-area-context";
 import Footer from "../../Footer";
 import Header, { ClassInfo } from "../Header";
+import {
+  cleanDbString,
+  fetchWithRegion,
+  resolveAdminImageUri,
+} from "../primaryMediaUtils";
 
 const { width } = Dimensions.get("window");
+const CARD_SIZE = (width - 16 * 2 - 12) / 2;
 
-interface Feature {
-  id_ky_nang: number;
-  ma_ky_nang: string;
-  ten_ky_nang: string;
-  mo_ta: string;
-  icon: string;
-  lop: number;
-  url_link?: string;
-  ten_chuong_trinh?: string;
-  bgColor?: string;
+interface PhanHocRow {
+  id: number;
+  lop_id: number;
+  so_phan: number;
+  ten_phan: string;
+  mo_ta?: string | null;
 }
 
-const BG_COLORS = ["#E0F7FA", "#FFF3E0", "#E8F5E9", "#E0F2FE", "#CCCCFF"];
+interface TuanHocRow {
+  id: number;
+  so_tuan: number;
+  ten_tuan: string;
+  hinh_anh?: string | null;
+  thu_tu?: number;
+}
+
+interface ChuDeRow {
+  id: number;
+  lop_id: number;
+  so_chu_de: number;
+  ten_chu_de: string;
+  hinh_anh?: string | null;
+  thu_tu?: number;
+}
+
+interface BaiDocRow {
+  id: number;
+  lop_id: number;
+  chu_de_id?: number | null;
+  tuan_so?: number | null;
+  bai_so?: number | null;
+  ten_bai: string;
+  hinh_anh_bai?: string | null;
+  tac_gia?: string | null;
+}
+
+const DEFAULT_TUAN_LOP1: TuanHocRow[] = [
+  { id: 1, so_tuan: 1, ten_tuan: "Tuần 1", hinh_anh: null, thu_tu: 1 },
+  { id: 2, so_tuan: 3, ten_tuan: "Tuần 3", hinh_anh: null, thu_tu: 2 },
+  { id: 3, so_tuan: 5, ten_tuan: "Tuần 5", hinh_anh: null, thu_tu: 3 },
+];
+
+const DEFAULT_CHU_DE_LOP1: ChuDeRow[] = [
+  { id: 1, lop_id: 1, so_chu_de: 1, ten_chu_de: "Chủ đề 1", hinh_anh: null, thu_tu: 1 },
+];
+
+const getLocalWeekFallbackImage = (soTuan: number) => {
+  if (soTuan === 1) return require("@/assets/images/hsth_tuan1.png");
+  if (soTuan === 3) return require("@/assets/images/hsth_tuan3.png");
+  if (soTuan === 5) return require("@/assets/images/hsth_tuan5.png");
+  return require("@/assets/images/hsth_tuan1.png");
+};
 
 export default function PracticeReadingClass1Screen({ navigation, route }: any) {
-  // Lấy params từ React Navigation route (nhất quán với createNativeStackNavigator)
   const [name, setName] = useState<string>(
     route?.params?.ho_ten || route?.params?.name || "Mai Thanh An"
   );
@@ -47,11 +95,17 @@ export default function PracticeReadingClass1Screen({ navigation, route }: any) 
       ? route.params.classes
       : [{ lop: 1 }, { lop: 2 }, { lop: 3 }]
   );
-
-  // Ưu tiên lấy tên kỹ năng từ params, fallback "Tập đọc lớp 1"
   const [tenKyNang, setTenKyNang] = useState<string>(
-    route?.params?.ten_ky_nang || "Tập đọc lớp 1",
+    route?.params?.ten_ky_nang || "Tập đọc lớp 1"
   );
+
+  const [phanHocList, setPhanHocList] = useState<PhanHocRow[]>([]);
+  const [tuanList, setTuanList] = useState<TuanHocRow[]>(DEFAULT_TUAN_LOP1);
+  const [chuDeList, setChuDeList] = useState<ChuDeRow[]>(DEFAULT_CHU_DE_LOP1);
+  const [unassignedDocs, setUnassignedDocs] = useState<BaiDocRow[]>([]);
+  const [failedWeekImgs, setFailedWeekImgs] = useState<Record<number, boolean>>({});
+  const [failedTopicImgs, setFailedTopicImgs] = useState<Record<number, boolean>>({});
+  const [loading, setLoading] = useState<boolean>(true);
 
   useEffect(() => {
     if (route?.params?.ho_ten || route?.params?.name) {
@@ -68,6 +122,61 @@ export default function PracticeReadingClass1Screen({ navigation, route }: any) 
     }
   }, [route?.params]);
 
+  const loadDataFromDb = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [phanRes, tuanRes, chuDeRes, baiDocRes] = await Promise.all([
+        fetchWithRegion(`${API_ENDPOINTS.GET_PHAN_HOC}?lop_id=1`).catch(() => null),
+        fetchWithRegion(API_ENDPOINTS.GET_TUAN_HOC_LOP1).catch(() => null),
+        fetchWithRegion(`${API_ENDPOINTS.GET_CHU_DE}?lop_id=1`).catch(() => null),
+        fetchWithRegion(`${API_ENDPOINTS.GET_BAI_DOC}?lop_id=1`).catch(() => null),
+      ]);
+
+      if (phanRes && phanRes.ok) {
+        const pData = await phanRes.json();
+        if (Array.isArray(pData) && pData.length > 0) setPhanHocList(pData);
+      }
+
+      if (tuanRes && tuanRes.ok) {
+        const tData = await tuanRes.json();
+        if (Array.isArray(tData) && tData.length > 0) {
+          setTuanList(tData);
+        }
+      }
+
+      let loadedChuDeIds = new Set<number>();
+      if (chuDeRes && chuDeRes.ok) {
+        const cData = await chuDeRes.json();
+        if (Array.isArray(cData) && cData.length > 0) {
+          setChuDeList(cData);
+          loadedChuDeIds = new Set(cData.map((c: ChuDeRow) => Number(c.id)));
+        }
+      }
+
+      if (baiDocRes && baiDocRes.ok) {
+        const bData = await baiDocRes.json();
+        if (Array.isArray(bData)) {
+          const orphan = bData.filter(
+            (b: BaiDocRow) =>
+              !b.chu_de_id ||
+              (loadedChuDeIds.size > 0 && !loadedChuDeIds.has(Number(b.chu_de_id)))
+          );
+          setUnassignedDocs(orphan);
+        }
+      }
+    } catch (err) {
+      console.log("Dùng dữ liệu mặc định Tập đọc lớp 1:", err);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadDataFromDb();
+    }, [loadDataFromDb])
+  );
+
   const navParams = {
     ho_ten: name,
     name: name,
@@ -78,18 +187,29 @@ export default function PracticeReadingClass1Screen({ navigation, route }: any) 
     id_nguoi_dung: route?.params?.id_nguoi_dung || 1,
   };
 
-  const handleNavigate = (screenName?: string, customSkill?: string) => {
-    if (!screenName) {
-      Alert.alert(
-        "Thông báo",
-        `Tính năng "${customSkill || tenKyNang}" đang được phát triển!`,
-      );
-      return;
-    }
+  const phan1Info = phanHocList.find((p) => Number(p.so_phan) === 1);
+  const phan2Info = phanHocList.find((p) => Number(p.so_phan) === 2);
 
-    navigation.navigate(screenName, {
+  const handleOpenWeek = (tuan: TuanHocRow) => {
+    let targetScreen = "ReadingWeekDetailsClass1week1";
+    if (Number(tuan.so_tuan) === 3) targetScreen = "ReadingWeekDetailsClass1week3";
+    else if (Number(tuan.so_tuan) === 5) targetScreen = "ReadingWeekDetailsClass1week5";
+
+    navigation.navigate(targetScreen, {
       ...navParams,
-      ten_ky_nang: customSkill || tenKyNang,
+      tuan_id: tuan.id,
+      so_tuan: tuan.so_tuan,
+      ten_tuan: tuan.ten_tuan,
+    });
+  };
+
+  const handleOpenTopic = (topic: ChuDeRow) => {
+    navigation.navigate("ReadingTopicDetails_Topic1Class1Screen", {
+      ...navParams,
+      lop_id: 1,
+      chu_de_id: topic.id,
+      so_chu_de: topic.so_chu_de,
+      ten_chu_de: topic.ten_chu_de,
     });
   };
 
@@ -109,7 +229,7 @@ export default function PracticeReadingClass1Screen({ navigation, route }: any) 
         }
       />
 
-      {/* Banner Kỹ năng - ĐÃ SỬA */}
+      {/* Banner Kỹ năng */}
       <View style={styles.bannerContainer}>
         <ImageBackground
           source={require("@/assets/images/banner-chuong-trinh.png")}
@@ -127,84 +247,146 @@ export default function PracticeReadingClass1Screen({ navigation, route }: any) 
         style={styles.mainContent}
         contentContainerStyle={styles.scrollContent}
       >
-        {/* Grid 4 hình */}
-        <View style={styles.imageGrid}>
-          <View style={styles.imageRow}>
-            <TouchableOpacity
-              activeOpacity={0.8}
-              onPress={() =>
-                navigation.navigate("ReadingWeekDetailsClass1week1", navParams)
-              }
-            >
-              <Image
-                source={require("@/assets/images/hsth_tuan1.png")}
-                style={styles.imageBox}
-                resizeMode="cover"
-              />
-            </TouchableOpacity>
-            <TouchableOpacity
-              activeOpacity={0.8}
-              onPress={() =>
-                navigation.navigate("ReadingWeekDetailsClass1week3", navParams)
-              }
-            >
-              <Image
-                source={require("@/assets/images/hsth_tuan3.png")}
-                style={styles.imageBox}
-                resizeMode="cover"
-              />
-            </TouchableOpacity>
+        {loading && tuanList.length === 0 ? (
+          <View style={styles.loadingBox}>
+            <ActivityIndicator size="large" color="#2563EB" />
           </View>
+        ) : (
+          <>
+            {/* PHẦN 1: ĐỌC ÂM, TỪ, CÂU (tuan_hoc_lop1) */}
+            <View style={styles.partHeaderBox}>
+              <Text style={styles.partTitle}>
+                🔤 Phần 1: {cleanDbString(phan1Info?.ten_phan) || "Đọc âm, từ, câu"}
+              </Text>
+              {cleanDbString(phan1Info?.mo_ta) && (
+                <Text style={styles.partDesc}>{phan1Info?.mo_ta}</Text>
+              )}
+            </View>
 
-          <View style={styles.imageRow}>
-            <TouchableOpacity
-              activeOpacity={0.8}
-              onPress={() =>
-                navigation.navigate("ReadingWeekDetailsClass1week5", navParams)
-              }
-            >
-              <Image
-                source={require("@/assets/images/hsth_tuan5.png")}
-                style={styles.imageBox}
-                resizeMode="cover"
-              />
-            </TouchableOpacity>
-          </View>
-        </View>
+            <View style={styles.cardsWrap}>
+              {tuanList.map((tuan) => {
+                const adminImg = !failedWeekImgs[tuan.id]
+                  ? resolveAdminImageUri(tuan.hinh_anh)
+                  : null;
+                return (
+                  <TouchableOpacity
+                    key={`tuan-${tuan.id}`}
+                    style={styles.cardWrapper}
+                    activeOpacity={0.82}
+                    onPress={() => handleOpenWeek(tuan)}
+                  >
+                    {adminImg ? (
+                      <Image
+                        source={{ uri: adminImg }}
+                        style={styles.imageBox}
+                        resizeMode="cover"
+                        onError={() =>
+                          setFailedWeekImgs((prev) => ({ ...prev, [tuan.id]: true }))
+                        }
+                      />
+                    ) : (
+                      <Image
+                        source={getLocalWeekFallbackImage(Number(tuan.so_tuan))}
+                        style={styles.imageBox}
+                        resizeMode="cover"
+                      />
+                    )}
+                    <Text style={styles.cardLabel}>{tuan.ten_tuan}</Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
 
-        {/* Grid 4 hình */}
-        <TouchableOpacity
-          activeOpacity={0.8}
-          onPress={() =>
-            navigation.navigate("ReadingTopicDetails_Topic1Class1Screen", navParams)
-          }
-        >
-          <Image
-            source={require("@/assets/images/chude1.png")}
-            style={styles.imageBox}
-            resizeMode="cover"
-          />
-        </TouchableOpacity>
-        {/* <Image
-              source={require('@/assets/images/hsth_tuan3.png')}
-              style={styles.imageBox}
-              resizeMode="cover"
-            />
-          </View>
+            {/* PHẦN 2: ĐOẠN VĂN THEO CHỦ ĐỀ (chu_de & bai_doc) */}
+            <View style={[styles.partHeaderBox, { marginTop: 22 }]}>
+              <Text style={styles.partTitle}>
+                📖 Phần 2: {cleanDbString(phan2Info?.ten_phan) || "Đoạn văn"}
+              </Text>
+              {cleanDbString(phan2Info?.mo_ta) && (
+                <Text style={styles.partDesc}>{phan2Info?.mo_ta}</Text>
+              )}
+            </View>
 
-          // <View style={styles.imageRow}>
-          //   <Image
-          //     source={require('@/assets/images/hsth_tuan5.png')}
-          //     style={styles.imageBox}
-          //     resizeMode="cover"
-          //   />
-          //   {/* <Image
-          //     source={require('@/assets/images/hsth_tuan1.png')}
-          //     style={styles.imageBox}
-          //     resizeMode="cover"
-          //   /> 
-          // </View>
-        </View>*/}
+            <View style={styles.cardsWrap}>
+              {chuDeList.map((topic) => {
+                const adminTopicImg = !failedTopicImgs[topic.id]
+                  ? resolveAdminImageUri(topic.hinh_anh)
+                  : null;
+                return (
+                  <TouchableOpacity
+                    key={`chude-${topic.id}`}
+                    style={styles.cardWrapper}
+                    activeOpacity={0.82}
+                    onPress={() => handleOpenTopic(topic)}
+                  >
+                    {adminTopicImg ? (
+                      <Image
+                        source={{ uri: adminTopicImg }}
+                        style={styles.imageBox}
+                        resizeMode="cover"
+                        onError={() =>
+                          setFailedTopicImgs((prev) => ({ ...prev, [topic.id]: true }))
+                        }
+                      />
+                    ) : (
+                      <Image
+                        source={require("@/assets/images/chude1.png")}
+                        style={styles.imageBox}
+                        resizeMode="cover"
+                      />
+                    )}
+                    <Text style={styles.cardLabel}>{topic.ten_chu_de}</Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+
+            {/* Bài đọc thêm chưa chọn chủ đề (nếu Admin thêm trực tiếp vào bai_doc với chu_de_id = NULL) */}
+            {unassignedDocs.length > 0 && (
+              <>
+                <View style={[styles.partHeaderBox, { marginTop: 20 }]}>
+                  <Text style={styles.partTitle}>✨ Bài đọc bổ sung</Text>
+                </View>
+                <View style={styles.cardsWrap}>
+                  {unassignedDocs.map((doc) => {
+                    const docImg = resolveAdminImageUri(doc.hinh_anh_bai);
+                    return (
+                      <TouchableOpacity
+                        key={`doc-${doc.id}`}
+                        style={styles.cardWrapper}
+                        activeOpacity={0.82}
+                        onPress={() =>
+                          navigation.navigate("ReadingPronunciationTopic1", {
+                            ...navParams,
+                            bai_doc_id: doc.id,
+                            ten_bai: doc.ten_bai,
+                          })
+                        }
+                      >
+                        {docImg ? (
+                          <Image
+                            source={{ uri: docImg }}
+                            style={styles.imageBox}
+                            resizeMode="cover"
+                          />
+                        ) : (
+                          <Image
+                            source={require("@/assets/images/bai1_chude1.png")}
+                            style={styles.imageBox}
+                            resizeMode="cover"
+                          />
+                        )}
+                        <Text style={styles.cardLabel} numberOfLines={2}>
+                          {doc.ten_bai}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              </>
+            )}
+          </>
+        )}
       </ScrollView>
       <Footer />
     </SafeAreaView>
@@ -216,69 +398,89 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: "#F8F9FA",
   },
-  /* Banner Chương trình */
   bannerContainer: {
     alignItems: "center",
     marginHorizontal: 5,
     marginTop: 8,
     marginBottom: 5,
   },
-
   bannerBackground: {
     width: "100%",
     height: 85,
     justifyContent: "center",
     alignItems: "center",
   },
-
   bannerTextContainer: {
     alignItems: "center",
     marginTop: -25,
   },
-
   bannerTitle: {
     fontSize: 16,
     fontWeight: "700",
     color: "#E53E3E",
     letterSpacing: 0.5,
   },
-
   bannerSubtitle: {
     fontSize: 14,
     color: "#2B6CB0",
     marginTop: 2,
     textTransform: "uppercase",
   },
-
   mainContent: {
     flex: 1,
   },
-
-  sectionTitle: {
-    fontSize: 20,
-    fontWeight: "700",
-    color: "#1E40AF",
-    marginBottom: 16,
-    marginTop: 12,
-    paddingHorizontal: 16,
-  },
   scrollContent: {
     paddingHorizontal: 16,
-    paddingBottom: 20,
+    paddingBottom: 28,
   },
-  imageGrid: {
-    marginVertical: 12,
-    gap: 12, // khoảng cách giữa 2 hàng
+  loadingBox: {
+    paddingVertical: 40,
+    alignItems: "center",
   },
-  imageRow: {
+  partHeaderBox: {
+    marginTop: 8,
+    marginBottom: 12,
+  },
+  partTitle: {
+    fontSize: 18,
+    fontWeight: "800",
+    color: "#1E40AF",
+  },
+  partDesc: {
+    fontSize: 12.5,
+    color: "#64748B",
+    marginTop: 2,
+  },
+  cardsWrap: {
     flexDirection: "row",
+    flexWrap: "wrap",
     justifyContent: "space-between",
-    gap: 12, // khoảng cách giữa 2 ảnh trong 1 hàng
+    rowGap: 14,
+  },
+  cardWrapper: {
+    width: CARD_SIZE,
+    backgroundColor: "#FFFFFF",
+    borderRadius: 14,
+    overflow: "hidden",
+    borderWidth: 1,
+    borderColor: "#E2E8F0",
+    elevation: 2,
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 1 },
+    shadowOpacity: 0.08,
+    shadowRadius: 4,
   },
   imageBox: {
-    width: (width - 16 * 2 - 12) / 2, // tính đúng 2 cột
-    height: (width - 16 * 2 - 12) / 2, // vuông
-    borderRadius: 12,
+    width: "100%",
+    height: CARD_SIZE,
     backgroundColor: "#E5E7EB",
+  },
+  cardLabel: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: "#1E293B",
+    textAlign: "center",
+    paddingVertical: 8,
+    paddingHorizontal: 8,
   },
 });

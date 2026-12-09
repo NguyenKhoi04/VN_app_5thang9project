@@ -12,7 +12,9 @@ import {
 
 export interface ClassInfo {
   lop: number | string;
+  ten_lop?: string;
   ten_chuong_trinh?: string;
+  anh_bia?: string | null;
 }
 
 interface HeaderProps {
@@ -57,6 +59,7 @@ const Header = ({
 
     return list.map((cls: any, index: number) => {
       let num = index + 1;
+      let customLabel = '';
       if (typeof cls === 'number') {
         num = cls;
       } else if (typeof cls === 'string') {
@@ -67,8 +70,11 @@ const Header = ({
           ? cls.lop
           : parseInt(String(cls.lop || '').replace(/\D/g, ''), 10);
         num = !isNaN(parsed) && parsed > 0 ? parsed : index + 1;
+        if (cls.ten_lop && !String(cls.ten_lop).includes('undefined')) {
+          customLabel = String(cls.ten_lop).trim();
+        }
       }
-      return { lop: num, label: `Lớp ${num}` };
+      return { lop: num, label: customLabel || `Lớp ${num}` };
     });
   }, [classes]);
 
