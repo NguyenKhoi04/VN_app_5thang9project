@@ -1,9 +1,11 @@
 // Phát âm tập đọc - Bài ki kì kí...
+import { API_ENDPOINTS } from "@/config/api";
+import { useFocusEffect } from "@react-navigation/native";
 import { createAudioPlayer } from "expo-audio";
 // import { useLocalSearchParams, useRouter } from "expo-router";
 
 import { useLocalSearchParams } from "expo-router";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   Dimensions,
   Image,
@@ -18,6 +20,8 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import Footer from "../../Footer";
 import Header, { ClassInfo } from "../Header";
+import { fetchWithRegion } from "../primaryMediaUtils";
+import DynamicLop1Phan1Lesson from "./DynamicLop1Phan1Lesson";
 
 const { width } = Dimensions.get("window");
 
@@ -41,7 +45,27 @@ export default function PracticeReadingScreen({ navigation, route }: any) {
   const [tenKyNang, setTenKyNang] = useState<string>(
     route?.params?.ten_ky_nang || params?.ten_ky_nang || "Tập đọc lớp 1"
   );
-  const [tenBaiHoc] = useState("rạ  rế  rổ  sả  sẽ  sò");
+  const [tenBaiHoc, setTenBaiHoc] = useState(
+    route?.params?.ten_bai_hoc || "rạ  rế  rổ  sả  sẽ  sò"
+  );
+  const [hasDbChuAm, setHasDbChuAm] = useState(false);
+  const baiHocId = Number(route?.params?.bai_hoc_id || 4);
+
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      if (route?.params?.ten_bai_hoc) setTenBaiHoc(route.params.ten_bai_hoc);
+      fetchWithRegion(`${API_ENDPOINTS.GET_CHU_AM_VAN}?bai_hoc_id=${baiHocId}`)
+        .then((r) => (r.ok ? r.json() : []))
+        .then((arr) => {
+          if (active) setHasDbChuAm(Array.isArray(arr) && arr.length > 0);
+        })
+        .catch(() => {});
+      return () => {
+        active = false;
+      };
+    }, [baiHocId, route?.params?.ten_bai_hoc])
+  );
 
   useEffect(() => {
     const incomingName = route?.params?.ho_ten || route?.params?.name || params?.ho_ten;
@@ -52,6 +76,17 @@ export default function PracticeReadingScreen({ navigation, route }: any) {
       setTenKyNang(route?.params?.ten_ky_nang || params?.ten_ky_nang);
     }
   }, [route?.params, (params as any)?.ho_ten, (params as any)?.ten_ky_nang]);
+
+  if (hasDbChuAm) {
+    return (
+      <DynamicLop1Phan1Lesson
+        navigation={navigation}
+        route={route}
+        defaultBaiHocId={baiHocId}
+        defaultTenBaiHoc={tenBaiHoc}
+      />
+    );
+  }
 
   const navParams = {
     ho_ten: name,

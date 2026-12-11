@@ -640,76 +640,34 @@ export default function DynamicSpellingStudentsScreen({
       </View>
 
       <ScrollView contentContainerStyle={styles.scrollContent}>
-        {/* ======================================================== */}
-        {/* KHUNG CHỌN BÀI CHÍNH TẢ ĐỘNG TỪ ADMIN (bai_chinh_ta_hs) */}
-        {/* ======================================================== */}
-        <View style={styles.selectorCard}>
-          <Text style={styles.selectorHeader}>
-            📚 Danh sách bài chính tả Lớp {currentLopId} ({lessons.length} bài)
-          </Text>
-          {isLoadingLesson && lessons.length === 0 ? (
-            <View style={styles.emptyAudioBox}>
-              <ActivityIndicator size="small" color="#2563EB" />
-              <Text style={styles.emptyAudioText}>Đang tải danh sách đề...</Text>
-            </View>
-          ) : lessons.length === 0 ? (
-            <Text style={styles.emptySelectorText}>
-              Chưa có bài chính tả nào cho Lớp {currentLopId} trong CSDL.
-            </Text>
-          ) : (
-            <View style={styles.lessonChipsList}>
-              {lessons.map((item, idx) => {
-                const isSelected = currentLesson?.id === item.id;
-                const hasAudio = Boolean(cleanDbString(item.file_audio_mau));
-                return (
-                  <TouchableOpacity
-                    key={item.id}
+        {/* Nút chuyển bài gọn như tab chế độ (chỉ hiện khi lớp đó có từ 2 bài chính tả trở lên) */}
+        {lessons.length > 1 && (
+          <View style={styles.compactTabsRow}>
+            {lessons.map((item, idx) => {
+              const isSelected = currentLesson?.id === item.id;
+              return (
+                <TouchableOpacity
+                  key={item.id}
+                  style={[
+                    styles.compactTabPill,
+                    isSelected && styles.compactTabPillActive,
+                  ]}
+                  activeOpacity={0.8}
+                  onPress={() => handleSelectLesson(item.id)}
+                >
+                  <Text
                     style={[
-                      styles.lessonOptionCard,
-                      isSelected && styles.lessonOptionCardActive,
+                      styles.compactTabText,
+                      isSelected && styles.compactTabTextActive,
                     ]}
-                    activeOpacity={0.8}
-                    onPress={() => handleSelectLesson(item.id)}
                   >
-                    <View style={styles.lessonOptionTopRow}>
-                      <View
-                        style={[
-                          styles.weekPill,
-                          isSelected && styles.weekPillActive,
-                        ]}
-                      >
-                        <Text
-                          style={[
-                            styles.weekPillText,
-                            isSelected && styles.weekPillTextActive,
-                          ]}
-                        >
-                          {item.tuan_so ? `Tuần ${item.tuan_so}` : `Đề ${idx + 1}`}
-                        </Text>
-                      </View>
-                      <Text
-                        style={[
-                          styles.audioTagText,
-                          isSelected && { color: "#DBEAFE" },
-                        ]}
-                      >
-                        {hasAudio ? "🔊 Audio Admin" : "🗣️ Giọng đọc AI"}
-                      </Text>
-                    </View>
-                    <Text
-                      style={[
-                        styles.lessonOptionTitle,
-                        isSelected && styles.lessonOptionTitleActive,
-                      ]}
-                    >
-                      {item.tieu_de}
-                    </Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-          )}
-        </View>
+                    Bài {idx + 1}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+        )}
 
         {/* ======================================================== */}
         {/* KHUNG 1: NGHE (TỪ BẢNG bai_chinh_ta_hs) */}
@@ -1104,74 +1062,27 @@ const styles = StyleSheet.create({
     gap: 20,
   },
 
-  // Khung chọn đề chính tả từ Admin
-  selectorCard: {
-    backgroundColor: "#FFFFFF",
-    borderRadius: 18,
-    padding: 14,
-    borderWidth: 1.5,
-    borderColor: "#BFDBFE",
-  },
-  selectorHeader: {
-    fontSize: 15,
-    fontWeight: "800",
-    color: "#1E40AF",
-    marginBottom: 10,
-  },
-  emptySelectorText: {
-    fontSize: 13.5,
-    color: "#64748B",
-    fontStyle: "italic",
-  },
-  lessonChipsList: {
-    gap: 8,
-  },
-  lessonOptionCard: {
-    backgroundColor: "#F8FAFC",
-    borderWidth: 1.5,
-    borderColor: "#CBD5E1",
-    borderRadius: 12,
-    paddingVertical: 10,
-    paddingHorizontal: 12,
-  },
-  lessonOptionCardActive: {
-    backgroundColor: "#2563EB",
-    borderColor: "#1D4ED8",
-  },
-  lessonOptionTopRow: {
+  // Tab chọn bài chính tả tối giản (Bài 1, Bài 2...)
+  compactTabsRow: {
     flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    marginBottom: 4,
+    flexWrap: "wrap",
+    gap: 10,
   },
-  weekPill: {
-    backgroundColor: "#DBEAFE",
-    paddingHorizontal: 8,
-    paddingVertical: 2,
-    borderRadius: 8,
+  compactTabPill: {
+    paddingVertical: 8,
+    paddingHorizontal: 18,
+    borderRadius: 20,
+    backgroundColor: "#E2E8F0",
   },
-  weekPillActive: {
-    backgroundColor: "rgba(255,255,255,0.22)",
+  compactTabPillActive: {
+    backgroundColor: "#2563EB",
   },
-  weekPillText: {
-    fontSize: 11,
-    fontWeight: "700",
-    color: "#1E40AF",
-  },
-  weekPillTextActive: {
-    color: "#FFFFFF",
-  },
-  audioTagText: {
-    fontSize: 11,
+  compactTabText: {
+    fontSize: 14,
     fontWeight: "600",
     color: "#64748B",
   },
-  lessonOptionTitle: {
-    fontSize: 14.5,
-    fontWeight: "700",
-    color: "#1E293B",
-  },
-  lessonOptionTitleActive: {
+  compactTabTextActive: {
     color: "#FFFFFF",
   },
 

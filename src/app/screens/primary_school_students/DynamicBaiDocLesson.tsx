@@ -1,13 +1,10 @@
-// Màn hình học Bài đọc Đoạn văn / Thơ động cho Lớp 1, 2, 3
-// Đồng bộ đầy đủ 5 bảng từ Admin: bai_doc, doan_van, tu_kho, cau_hoi_bai_doc, am_thanh_bai_doc
+// Màn hình học Bài đọc Đoạn văn / Thơ (giữ đúng giao diện gốc tối giản, đồng bộ dữ liệu động từ Admin)
 import { API_ENDPOINTS } from "@/config/api";
 import { useFocusEffect } from "@react-navigation/native";
 import { useLocalSearchParams } from "expo-router";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  ActivityIndicator,
   Dimensions,
-  Image,
   ImageBackground,
   Modal,
   Pressable,
@@ -23,7 +20,6 @@ import {
   cleanDbString,
   fetchWithRegion,
   playAdminOrFallbackAudio,
-  resolveAdminImageUri,
 } from "./primaryMediaUtils";
 
 const { width } = Dimensions.get("window");
@@ -38,7 +34,6 @@ interface BaiDocDetail {
   hinh_anh_bai?: string | null;
   tac_gia?: string | null;
   noi_dung_day_du: string;
-  ten_chu_de?: string | null;
 }
 
 interface DoanVanRow {
@@ -81,9 +76,7 @@ interface AmThanhBaiDocRow {
   duong_dan?: string | null;
 }
 
-// Map âm thanh tĩnh có sẵn trong ứng dụng làm dự phòng khi duong_dan trong DB để NULL
 const LOCAL_BAIDOC_AUDIO_MAP: Record<string, any> = {
-  // Bài 1 Lớp 1: Tôi là học sinh lớp 1 (bai_doc_id = 1)
   docmau_bai1_topic1: require("../../../../text-to-speech/speech_docmau_bai1_topic1.wav"),
   bai1_doan1: require("../../../../text-to-speech/speech_docmau_doan1_bai1_topic1.wav"),
   bai1_doan2: require("../../../../text-to-speech/speech_docmau_doan2_bai1_topic1.wav"),
@@ -92,7 +85,6 @@ const LOCAL_BAIDOC_AUDIO_MAP: Record<string, any> = {
   hanh_dien: require("../../../../text-to-speech/speech_docmau_hanh_dien.wav"),
   chung_chac: require("../../../../text-to-speech/speech_docmau_chung_chac.wav"),
 
-  // Bài 5 Tuần 3 Lớp 2: Em có xinh không? (bai_doc_id = 2)
   docmau_bai5week3: require("../../../../text-to-speech/speech_docmau_bai5week3.wav"),
   doan1: require("../../../../text-to-speech/speech_docmau_doan1_bai5week3.wav"),
   doan2: require("../../../../text-to-speech/speech_docmau_doan2_bai5week3.wav"),
@@ -103,7 +95,6 @@ const LOCAL_BAIDOC_AUDIO_MAP: Record<string, any> = {
   dap_an_1: require("../../../../text-to-speech/speech_dap_an_1_bai5week3.wav"),
   dap_an_2: require("../../../../text-to-speech/speech_dap_an_2_bai5week3.wav"),
 
-  // Bài 6 Tuần 3 Lớp 2: Một giờ học (bai_doc_id = 3)
   docmau_bai6_week3: require("../../../../text-to-speech/speech_docmau_bai6_week3.wav"),
   bai3_doan1: require("../../../../text-to-speech/speech_doan1_bai6_week3.wav"),
   bai3_doan2: require("../../../../text-to-speech/speech_doan2_bai6_week3.wav"),
@@ -114,13 +105,8 @@ const LOCAL_BAIDOC_AUDIO_MAP: Record<string, any> = {
   cau_hoi_bai6_1: require("../../../../text-to-speech/speech_cauhoi1_bai6_week3.wav"),
   dap_an_bai6_1: require("../../../../text-to-speech/speech_dapan1_bai6_week3.wav"),
 
-  // Bài 9 Tuần 5 Lớp 2: Cô giáo lớp em (bai_doc_id = 4)
   docmau_bai9_week5: require("../../../../text-to-speech/speech_docmau_bai9_week5.wav"),
-
-  // Bài 11 Tuần 6 Lớp 2: Cái trống trường em (bai_doc_id = 5)
   docmau_bai11_week6: require("../../../../text-to-speech/speech_docmau_bai11_week6.wav"),
-
-  // Bài 2 Tuần 3 Lớp 3: Về thăm quê (bai_doc_id = 6)
   docmau_bai2_week3class3: require("../../../../text-to-speech/speech_docmau_bai2_week3class3.wav"),
   chap_chon: require("../../../../text-to-speech/speech_chapchon.wav"),
 };
@@ -200,8 +186,6 @@ export default function DynamicBaiDocLesson({
   const [tuKhoList, setTuKhoList] = useState<TuKhoRow[]>([]);
   const [cauHoiList, setCauHoiList] = useState<CauHoiBaiDocRow[]>([]);
   const [amThanhList, setAmThanhList] = useState<AmThanhBaiDocRow[]>([]);
-  const [hinhAnhBaiUri, setHinhAnhBaiUri] = useState<string | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
 
   const [mode, setMode] = useState<TabMode>("mau");
   const [openAnswers, setOpenAnswers] = useState<Record<number, boolean>>({});
@@ -219,7 +203,6 @@ export default function DynamicBaiDocLesson({
   }, [route?.params, (params as any)?.ho_ten, (params as any)?.ten_ky_nang]);
 
   const loadAllBaiDocData = useCallback(async () => {
-    setLoading(true);
     try {
       let targetDoc: BaiDocDetail | null = null;
 
@@ -247,13 +230,8 @@ export default function DynamicBaiDocLesson({
         }
       }
 
-      if (!targetDoc) {
-        setLoading(false);
-        return;
-      }
-
+      if (!targetDoc) return;
       setDoc(targetDoc);
-      setHinhAnhBaiUri(resolveAdminImageUri(targetDoc.hinh_anh_bai));
 
       const docId = targetDoc.id;
       const [doanRes, tuKhoRes, cauHoiRes, amThanhRes] = await Promise.all([
@@ -271,7 +249,14 @@ export default function DynamicBaiDocLesson({
       if (tuKhoRes && tuKhoRes.ok) {
         const tkArr = await tuKhoRes.json();
         if (Array.isArray(tkArr) && tkArr.length > 0) {
-          setTuKhoList(tkArr);
+          // Chỉ giữ từ khó thực sự xuất hiện trong nội dung bài để không hiện nhầm bài khác
+          const fullLower = (targetDoc.noi_dung_day_du || "").toLowerCase();
+          const matchedInText = tkArr.filter((tk: TuKhoRow) => {
+            const w1 = (tk.tu || "").trim().toLowerCase();
+            const w2 = (tk.tu_goc || "").trim().toLowerCase();
+            return (w1 && fullLower.includes(w1)) || (w2 && fullLower.includes(w2));
+          });
+          setTuKhoList(matchedInText);
         } else if (docId === 1) {
           setTuKhoList(DEFAULT_TU_KHO_DOC_1);
         } else {
@@ -290,8 +275,6 @@ export default function DynamicBaiDocLesson({
       }
     } catch (err) {
       console.log("Lỗi tải chi tiết bài đọc từ CSDL:", err);
-    } finally {
-      setLoading(false);
     }
   }, [requestedDocId, lopId, defaultTuanSo, defaultBaiSo]);
 
@@ -301,7 +284,6 @@ export default function DynamicBaiDocLesson({
     }, [loadAllBaiDocData])
   );
 
-  // Tự động tách đoạn từ noi_dung_day_du nếu Admin chưa thêm dòng riêng trong bảng doan_van
   const effectiveParagraphs = useMemo<DoanVanRow[]>(() => {
     if (doanList.length > 0) return doanList;
     if (!doc?.noi_dung_day_du) return [];
@@ -314,11 +296,9 @@ export default function DynamicBaiDocLesson({
       bai_doc_id: doc.id,
       so_doan: idx + 1,
       noi_dung: line,
-      ghi_chu: `Đoạn ${idx + 1}`,
     }));
   }, [doanList, doc]);
 
-  // Kiểm tra xem bài đọc là thơ (nhiều dòng ngắn) hay văn xuôi
   const isPoem = useMemo(() => {
     if (!doc?.noi_dung_day_du) return false;
     const lines = doc.noi_dung_day_du.split("\n").map((l) => l.trim()).filter(Boolean);
@@ -370,7 +350,7 @@ export default function DynamicBaiDocLesson({
     const dbPath = cleanDbString(tk.am_thanh);
     const maKey = cleanDbString(tk.ma_key);
     const localFallback = maKey ? LOCAL_BAIDOC_AUDIO_MAP[maKey] : null;
-    playAdminOrFallbackAudio(dbPath, localFallback, `${tk.tu}. ${tk.giai_thich}`);
+    playAdminOrFallbackAudio(dbPath, localFallback, tk.tu);
   };
 
   const handlePlayQuestionAudio = (q: CauHoiBaiDocRow, type: "cau" | "dap") => {
@@ -381,7 +361,6 @@ export default function DynamicBaiDocLesson({
     playAdminOrFallbackAudio(dbPath, localFallback, tts);
   };
 
-  // Tô đỏ trực tiếp từ khó ngay trong đoạn văn
   const renderHighlightedParagraph = (text: string) => {
     if (!tuKhoList.length) return text;
     const targets: { phrase: string; row: TuKhoRow }[] = [];
@@ -393,7 +372,6 @@ export default function DynamicBaiDocLesson({
     });
     if (!targets.length) return text;
 
-    // Sắp xếp cụm dài trước để khớp chính xác
     targets.sort((a, b) => b.phrase.length - a.phrase.length);
     const escaped = targets.map((t) =>
       t.phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
@@ -419,7 +397,6 @@ export default function DynamicBaiDocLesson({
     });
   };
 
-  // Xây dựng danh sách tab động dựa trên dữ liệu có trong DB
   const availableTabs = useMemo(() => {
     const tabs: { key: TabMode; label: string }[] = [{ key: "mau", label: "Mẫu" }];
     if (tuKhoList.length > 0) {
@@ -427,7 +404,7 @@ export default function DynamicBaiDocLesson({
     }
     tabs.push({
       key: "tung_doan",
-      label: isPoem ? "Đọc từng khổ" : "Đọc theo mẫu",
+      label: isPoem ? "Hiểu từng khổ" : "Đọc theo mẫu",
     });
     if (cauHoiList.length > 0) {
       tabs.push({ key: "cau_hoi", label: "Tìm hiểu bài học" });
@@ -479,25 +456,21 @@ export default function DynamicBaiDocLesson({
         </ImageBackground>
       </View>
 
-      {loading && !doc ? (
-        <View style={styles.loadingBox}>
-          <ActivityIndicator size="large" color="#2563EB" />
-          <Text style={styles.loadingText}>Đang tải bài đọc từ CSDL...</Text>
-        </View>
-      ) : !doc ? (
-        <View style={styles.loadingBox}>
-          <Text style={styles.loadingText}>Chưa tìm thấy dữ liệu bài đọc này.</Text>
-        </View>
-      ) : (
+      {doc && (
         <>
-          {/* Thanh chuyển chế độ học */}
-          <View style={styles.modeButtons}>
+          {/* Nút chuyển chế độ giống y bản gốc */}
+          <View
+            style={[
+              styles.modeButtons,
+              availableTabs.length <= 3 && styles.modeButtonsRow,
+            ]}
+          >
             {availableTabs.map((tab) => (
               <Pressable
                 key={tab.key}
                 style={[
                   styles.modeBtn,
-                  availableTabs.length === 3 && styles.modeBtnThird,
+                  availableTabs.length > 3 && styles.modeBtnHalf,
                   mode === tab.key && styles.modeBtnActive,
                 ]}
                 onPress={() => setMode(tab.key)}
@@ -515,11 +488,10 @@ export default function DynamicBaiDocLesson({
           </View>
 
           <ScrollView contentContainerStyle={styles.scrollContent}>
-            {/* CHẾ ĐỘ 1: ĐỌC MẪU TOÀN BÀI */}
+            {/* 1. Mẫu */}
             {mode === "mau" && (
               <View style={styles.storyBox}>
                 <View style={styles.tabHeader}>
-                  <Text style={styles.tabTitle}>Nghe đọc mẫu</Text>
                   <Pressable onPress={handlePlayFullAudio}>
                     <Text style={styles.speaker}>🔊</Text>
                   </Pressable>
@@ -527,20 +499,10 @@ export default function DynamicBaiDocLesson({
 
                 <Text style={styles.title}>{doc.ten_bai}</Text>
 
-                {/* Hiển thị hình minh họa bài đọc upload từ Admin nếu có */}
-                {hinhAnhBaiUri && (
-                  <Image
-                    source={{ uri: hinhAnhBaiUri }}
-                    style={styles.articleIllustration}
-                    resizeMode="contain"
-                    onError={() => setHinhAnhBaiUri(null)}
-                  />
-                )}
-
                 {rawFullLines.map((line, idx) => (
                   <Text
                     key={idx}
-                    style={isPoem ? styles.poemLine : styles.paragraph}
+                    style={isPoem ? styles.poemStanza : styles.paragraph}
                   >
                     {isPoem ? line : `\u00A0\u00A0\u00A0\u00A0${line}`}
                   </Text>
@@ -552,7 +514,7 @@ export default function DynamicBaiDocLesson({
               </View>
             )}
 
-            {/* CHẾ ĐỘ 2: HIỂU TỪ KHÓ (bảng tu_kho) */}
+            {/* 2. Hiểu từ khó */}
             {mode === "tu_kho" && (
               <View style={styles.storyBox}>
                 <View style={styles.tabHeader}>
@@ -567,7 +529,7 @@ export default function DynamicBaiDocLesson({
                 {rawFullLines.map((line, idx) => (
                   <Text
                     key={idx}
-                    style={isPoem ? styles.poemLine : styles.paragraph}
+                    style={isPoem ? styles.poemStanza : styles.paragraph}
                   >
                     {!isPoem && "\u00A0\u00A0\u00A0\u00A0"}
                     {renderHighlightedParagraph(line)}
@@ -577,37 +539,15 @@ export default function DynamicBaiDocLesson({
                 {cleanDbString(doc.tac_gia) && (
                   <Text style={styles.author}>({doc.tac_gia})</Text>
                 )}
-
-                {/* Thẻ bấm nhanh tất cả từ khó từ Admin (kể cả từ đã quy đổi vùng miền) */}
-                {tuKhoList.length > 0 && (
-                  <View style={styles.tuKhoChipsCard}>
-                    <Text style={styles.tuKhoChipsHeader}>
-                      💡 Nhấn vào từ khó để nghe phát âm & xem giải nghĩa:
-                    </Text>
-                    <View style={styles.tuKhoChipsRow}>
-                      {tuKhoList.map((tk) => (
-                        <Pressable
-                          key={tk.id}
-                          style={styles.tuKhoChip}
-                          onPress={() => handleOpenTuKho(tk)}
-                        >
-                          <Text style={styles.tuKhoChipText}>
-                            🔊 {tk.tu} ?
-                          </Text>
-                        </Pressable>
-                      ))}
-                    </View>
-                  </View>
-                )}
               </View>
             )}
 
-            {/* CHẾ ĐỘ 3: ĐỌC TỪNG ĐOẠN / KHỔ (bảng doan_van + am_thanh_bai_doc) */}
+            {/* 3. Đọc theo mẫu (nền trắng sạch giống bản gốc) */}
             {mode === "tung_doan" && (
               <View style={styles.storyBox}>
                 <View style={styles.tabHeader}>
                   <Text style={styles.tabTitle}>
-                    {isPoem ? "Đọc từng khổ thơ" : "Đọc theo mẫu từng đoạn"}
+                    {isPoem ? "Đọc từng khổ thơ" : "Đọc theo mẫu"}
                   </Text>
                 </View>
 
@@ -622,20 +562,15 @@ export default function DynamicBaiDocLesson({
                     ]}
                     onPress={() => handlePlayParagraphAudio(para, idx)}
                   >
-                    <Text style={styles.speakerParagraph}>🔊</Text>
-                    <View style={{ flex: 1 }}>
-                      {cleanDbString(para.ghi_chu) && (
-                        <Text style={styles.doanBadgeText}>{para.ghi_chu}</Text>
-                      )}
-                      <Text
-                        style={
-                          isPoem ? styles.poemStanzaLeft : styles.paragraphNoMargin
-                        }
-                      >
-                        {!isPoem && "\u00A0\u00A0\u00A0\u00A0"}
-                        {para.noi_dung}
-                      </Text>
-                    </View>
+                    <Text style={styles.speaker_2}>🔊</Text>
+                    <Text
+                      style={
+                        isPoem ? styles.poemStanzaLine : styles.paragraph
+                      }
+                    >
+                      {!isPoem && "\u00A0\u00A0\u00A0\u00A0"}
+                      {para.noi_dung}
+                    </Text>
                   </Pressable>
                 ))}
 
@@ -645,7 +580,7 @@ export default function DynamicBaiDocLesson({
               </View>
             )}
 
-            {/* CHẾ ĐỘ 4: TÌM HIỂU BÀI HỌC (bảng cau_hoi_bai_doc) */}
+            {/* 4. Tìm hiểu bài học */}
             {mode === "cau_hoi" && (
               <View>
                 <View style={styles.storyBox}>
@@ -653,9 +588,6 @@ export default function DynamicBaiDocLesson({
                     <Text style={styles.tabTitle}>
                       Tìm hiểu bài và rút ra đại ý
                     </Text>
-                    <Pressable onPress={handlePlayFullAudio}>
-                      <Text style={styles.speaker}>🔊</Text>
-                    </Pressable>
                   </View>
 
                   <Text style={styles.title}>{doc.ten_bai}</Text>
@@ -663,7 +595,7 @@ export default function DynamicBaiDocLesson({
                   {rawFullLines.map((line, idx) => (
                     <Text
                       key={idx}
-                      style={isPoem ? styles.poemLine : styles.paragraph}
+                      style={isPoem ? styles.poemStanza : styles.paragraph}
                     >
                       {isPoem ? line : `\u00A0\u00A0\u00A0\u00A0${line}`}
                     </Text>
@@ -674,7 +606,6 @@ export default function DynamicBaiDocLesson({
                   )}
                 </View>
 
-                {/* Danh sách toàn bộ câu hỏi từ bảng cau_hoi_bai_doc */}
                 <View style={styles.questionSection}>
                   {cauHoiList.map((q, idx) => {
                     const isOpen = !!openAnswers[q.id];
@@ -738,19 +669,7 @@ export default function DynamicBaiDocLesson({
       <Modal visible={showExplain} transparent animationType="fade">
         <View style={styles.modalOverlay}>
           <View style={styles.modalBox}>
-            <View style={styles.modalTitleRow}>
-              <Text style={styles.modalTitle}>{explainItem?.tu}</Text>
-              {explainItem && (
-                <Pressable onPress={() => handleOpenTuKho(explainItem)}>
-                  <Text style={{ fontSize: 22 }}>🔊</Text>
-                </Pressable>
-              )}
-            </View>
-            {cleanDbString(explainItem?.chu_thich_vung_mien) && (
-              <Text style={styles.regionNoteText}>
-                {explainItem?.chu_thich_vung_mien}
-              </Text>
-            )}
+            <Text style={styles.modalTitle}>{explainItem?.tu}</Text>
             <Text style={styles.modalContent}>{explainItem?.giai_thich}</Text>
             <Pressable
               style={styles.closeBtn}
@@ -797,17 +716,6 @@ const styles = StyleSheet.create({
     marginTop: 2,
     textTransform: "uppercase",
   },
-  loadingBox: {
-    flex: 1,
-    justifyContent: "center",
-    alignItems: "center",
-    padding: 24,
-    gap: 10,
-  },
-  loadingText: {
-    fontSize: 14,
-    color: "#64748B",
-  },
   scrollContent: {
     padding: 16,
     paddingBottom: 40,
@@ -818,28 +726,29 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     paddingHorizontal: 16,
     marginBottom: 12,
-    marginTop: 6,
-    gap: 8,
+    gap: 10,
+  },
+  modeButtonsRow: {
+    justifyContent: "space-around",
   },
   modeBtn: {
-    width: (width - 44) / 2,
-    paddingVertical: 9,
-    paddingHorizontal: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 14,
     borderRadius: 20,
     backgroundColor: "#E2E8F0",
     alignItems: "center",
   },
-  modeBtnThird: {
-    width: (width - 52) / 3,
+  modeBtnHalf: {
+    width: (width - 52) / 2,
+    paddingVertical: 10,
   },
   modeBtnActive: {
     backgroundColor: "#2563EB",
   },
   modeText: {
-    fontSize: 13,
+    fontSize: 14,
     fontWeight: "600",
     color: "#64748B",
-    textAlign: "center",
   },
   modeTextActive: {
     color: "#FFFFFF",
@@ -850,7 +759,6 @@ const styles = StyleSheet.create({
     borderRadius: 20,
     padding: 18,
     backgroundColor: "#FFFFFF",
-    marginTop: 8,
   },
   tabHeader: {
     position: "absolute",
@@ -879,43 +787,33 @@ const styles = StyleSheet.create({
     marginBottom: 16,
     color: "#1E3A8A",
   },
-  articleIllustration: {
-    width: "100%",
-    height: 170,
-    borderRadius: 12,
-    marginBottom: 14,
-    backgroundColor: "#F8FAFC",
-  },
   paragraph: {
+    flex: 1,
     fontSize: 16,
     lineHeight: 26,
     color: "#1E293B",
-    marginBottom: 12,
+    marginBottom: 14,
     textAlign: "justify",
   },
-  paragraphNoMargin: {
-    fontSize: 16,
-    lineHeight: 26,
-    color: "#1E293B",
-    textAlign: "justify",
-  },
-  poemLine: {
+  poemStanza: {
     fontSize: 16,
     lineHeight: 28,
     color: "#1E293B",
-    marginBottom: 6,
+    marginBottom: 10,
     textAlign: "center",
   },
-  poemStanzaLeft: {
+  poemStanzaLine: {
+    flex: 1,
     fontSize: 16,
-    lineHeight: 26,
+    lineHeight: 28,
     color: "#1E293B",
+    marginLeft: 10,
   },
   author: {
     textAlign: "right",
     fontStyle: "italic",
     color: "#64748B",
-    marginTop: 10,
+    marginTop: 8,
   },
   hardWord: {
     color: "#DC2626",
@@ -926,71 +824,28 @@ const styles = StyleSheet.create({
     color: "#DC2626",
     fontWeight: "700",
   },
-  tuKhoChipsCard: {
-    marginTop: 16,
-    padding: 12,
-    backgroundColor: "#FEF2F2",
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: "#FECACA",
-  },
-  tuKhoChipsHeader: {
-    fontSize: 13,
-    fontWeight: "700",
-    color: "#991B1B",
-    marginBottom: 8,
-  },
-  tuKhoChipsRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    gap: 8,
-  },
-  tuKhoChip: {
-    backgroundColor: "#FFFFFF",
-    borderWidth: 1,
-    borderColor: "#FCA5A5",
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 16,
-  },
-  tuKhoChipText: {
-    fontSize: 14,
-    fontWeight: "700",
-    color: "#DC2626",
-  },
   sentenceLine: {
     flexDirection: "row",
     alignItems: "flex-start",
-    marginBottom: 14,
-    padding: 10,
-    backgroundColor: "#F8FAFC",
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: "#E2E8F0",
-    gap: 8,
-  },
-  doanBadgeText: {
-    fontSize: 12,
-    fontWeight: "700",
-    color: "#2563EB",
-    marginBottom: 4,
+    marginBottom: 12,
   },
   speaker: {
-    fontSize: 18,
-    marginLeft: 4,
+    fontSize: 16,
+    marginLeft: 5,
   },
-  speakerParagraph: {
-    fontSize: 18,
-    marginTop: 2,
+  speaker_2: {
+    fontSize: 14,
+    marginRight: 4,
+    marginTop: 4,
   },
   pressed: {
-    opacity: 0.72,
+    opacity: 0.7,
   },
   questionSection: {
     marginTop: 24,
   },
   questionBlock: {
-    marginBottom: 22,
+    marginBottom: 24,
   },
   questionHeader: {
     flexDirection: "row",
@@ -999,7 +854,7 @@ const styles = StyleSheet.create({
     marginBottom: 8,
   },
   questionLabel: {
-    fontSize: 15,
+    fontSize: 16,
     fontWeight: "700",
     color: "#1E3A8A",
     backgroundColor: "#DBEAFE",
@@ -1009,7 +864,7 @@ const styles = StyleSheet.create({
   },
   questionBox: {
     width: "100%",
-    minHeight: 64,
+    minHeight: 70,
     borderWidth: 1.5,
     borderColor: "#94A3B8",
     borderRadius: 12,
@@ -1071,28 +926,17 @@ const styles = StyleSheet.create({
     alignItems: "center",
   },
   modalBox: {
-    width: width * 0.84,
+    width: width * 0.8,
     backgroundColor: "#FFFFFF",
     borderRadius: 16,
     padding: 20,
     elevation: 5,
   },
-  modalTitleRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    marginBottom: 8,
-  },
   modalTitle: {
     fontSize: 20,
     fontWeight: "700",
     color: "#DC2626",
-  },
-  regionNoteText: {
-    fontSize: 13,
-    fontStyle: "italic",
-    color: "#2563EB",
-    marginBottom: 8,
+    marginBottom: 12,
   },
   modalContent: {
     fontSize: 16,
@@ -1112,4 +956,3 @@ const styles = StyleSheet.create({
     fontSize: 16,
   },
 });
-

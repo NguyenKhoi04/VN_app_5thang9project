@@ -1,9 +1,8 @@
-// Màn hình danh sách Bài đọc trong Chủ đề / Tuần (load động từ bảng bai_doc)
+// Danh sách bài đọc trong Chủ đề (giao diện gốc 2 cột hình vuông, đồng bộ bảng bai_doc từ Admin)
 import { API_ENDPOINTS } from "@/config/api";
 import { useFocusEffect } from "@react-navigation/native";
 import React, { useCallback, useEffect, useState } from "react";
 import {
-  ActivityIndicator,
   Dimensions,
   Image,
   ImageBackground,
@@ -17,13 +16,12 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import Footer from "../Footer";
 import Header, { ClassInfo } from "./Header";
 import {
-  cleanDbString,
   fetchWithRegion,
   resolveAdminImageUri,
 } from "./primaryMediaUtils";
 
 const { width } = Dimensions.get("window");
-const CARD_SIZE = (width - 16 * 2 - 12) / 2;
+const BOX_SIZE = (width - 16 * 2 - 12) / 2;
 
 interface BaiDocSummary {
   id: number;
@@ -33,8 +31,6 @@ interface BaiDocSummary {
   bai_so?: number | null;
   ten_bai: string;
   hinh_anh_bai?: string | null;
-  tac_gia?: string | null;
-  ten_chu_de?: string | null;
 }
 
 const getFallbackCardImage = (doc: BaiDocSummary, idx: number) => {
@@ -70,7 +66,6 @@ export default function DynamicTopicLessonsList({
     route?.params?.tuan_so !== undefined
       ? Number(route.params.tuan_so)
       : defaultTuanSo;
-  const tenChuDe = cleanDbString(route?.params?.ten_chu_de);
 
   const [name, setName] = useState<string>(
     route?.params?.ho_ten || route?.params?.name || "Mai Thanh An"
@@ -89,7 +84,6 @@ export default function DynamicTopicLessonsList({
 
   const [docs, setDocs] = useState<BaiDocSummary[]>([]);
   const [failedImgs, setFailedImgs] = useState<Record<number, boolean>>({});
-  const [loading, setLoading] = useState<boolean>(true);
 
   useEffect(() => {
     const incomingName = route?.params?.ho_ten || route?.params?.name;
@@ -100,7 +94,6 @@ export default function DynamicTopicLessonsList({
   }, [route?.params]);
 
   const loadTopicDocs = useCallback(async () => {
-    setLoading(true);
     try {
       const qs: string[] = [`lop_id=${lopId}`];
       if (chuDeId) qs.push(`chu_de_id=${chuDeId}`);
@@ -116,8 +109,6 @@ export default function DynamicTopicLessonsList({
       }
     } catch (err) {
       console.log("Lỗi tải danh sách bài đọc theo chủ đề:", err);
-    } finally {
-      setLoading(false);
     }
   }, [lopId, chuDeId, tuanSo]);
 
@@ -136,11 +127,6 @@ export default function DynamicTopicLessonsList({
     user: route?.params?.user || null,
     id_nguoi_dung: route?.params?.id_nguoi_dung || 1,
   };
-
-  const headerHeading =
-    tenChuDe ||
-    cleanDbString(docs[0]?.ten_chu_de) ||
-    (tuanSo ? `Tuần ${tuanSo}` : `Danh sách bài đọc Lớp ${lopId}`);
 
   return (
     <SafeAreaView style={styles.container}>
@@ -176,79 +162,45 @@ export default function DynamicTopicLessonsList({
         style={styles.mainContent}
         contentContainerStyle={styles.scrollContent}
       >
-        <Text style={styles.sectionTitle}>📖 {headerHeading}</Text>
+        <View style={styles.imageGrid}>
+          {docs.map((doc, idx) => {
+            const adminImg = !failedImgs[doc.id]
+              ? resolveAdminImageUri(doc.hinh_anh_bai)
+              : null;
 
-        {loading && docs.length === 0 ? (
-          <View style={styles.loadingBox}>
-            <ActivityIndicator size="large" color="#2563EB" />
-            <Text style={styles.loadingText}>Đang tải danh sách bài đọc...</Text>
-          </View>
-        ) : docs.length === 0 ? (
-          <View style={styles.emptyBox}>
-            <Text style={styles.emptyText}>
-              Chủ đề này hiện chưa có bài đọc nào trong bảng bai_doc.
-            </Text>
-          </View>
-        ) : (
-          <View style={styles.cardsWrap}>
-            {docs.map((doc, idx) => {
-              const adminImg = !failedImgs[doc.id]
-                ? resolveAdminImageUri(doc.hinh_anh_bai)
-                : null;
-              const badgeParts: string[] = [];
-              if (doc.tuan_so) badgeParts.push(`Tuần ${doc.tuan_so}`);
-              if (doc.bai_so) badgeParts.push(`Bài ${doc.bai_so}`);
-
-              return (
-                <TouchableOpacity
-                  key={doc.id}
-                  style={styles.cardWrapper}
-                  activeOpacity={0.82}
-                  onPress={() =>
-                    navigation.navigate(getLessonRouteByClass(lopId), {
-                      ...navParams,
-                      lop_id: lopId,
-                      bai_doc_id: doc.id,
-                      ten_bai: doc.ten_bai,
-                    })
-                  }
-                >
-                  {adminImg ? (
-                    <Image
-                      source={{ uri: adminImg }}
-                      style={styles.imageBox}
-                      resizeMode="cover"
-                      onError={() =>
-                        setFailedImgs((prev) => ({ ...prev, [doc.id]: true }))
-                      }
-                    />
-                  ) : (
-                    <Image
-                      source={getFallbackCardImage(doc, idx)}
-                      style={styles.imageBox}
-                      resizeMode="cover"
-                    />
-                  )}
-                  <View style={styles.captionBox}>
-                    {badgeParts.length > 0 && (
-                      <Text style={styles.badgeText}>
-                        {badgeParts.join(" • ")}
-                      </Text>
-                    )}
-                    <Text style={styles.titleText} numberOfLines={2}>
-                      {doc.ten_bai}
-                    </Text>
-                    {cleanDbString(doc.tac_gia) && (
-                      <Text style={styles.authorText} numberOfLines={1}>
-                        {doc.tac_gia}
-                      </Text>
-                    )}
-                  </View>
-                </TouchableOpacity>
-              );
-            })}
-          </View>
-        )}
+            return (
+              <TouchableOpacity
+                key={doc.id}
+                activeOpacity={0.8}
+                onPress={() =>
+                  navigation.navigate(getLessonRouteByClass(lopId), {
+                    ...navParams,
+                    lop_id: lopId,
+                    bai_doc_id: doc.id,
+                    ten_bai: doc.ten_bai,
+                  })
+                }
+              >
+                {adminImg ? (
+                  <Image
+                    source={{ uri: adminImg }}
+                    style={styles.imageBox}
+                    resizeMode="cover"
+                    onError={() =>
+                      setFailedImgs((prev) => ({ ...prev, [doc.id]: true }))
+                    }
+                  />
+                ) : (
+                  <Image
+                    source={getFallbackCardImage(doc, idx)}
+                    style={styles.imageBox}
+                    resizeMode="cover"
+                  />
+                )}
+              </TouchableOpacity>
+            );
+          })}
+        </View>
       </ScrollView>
 
       <Footer />
@@ -294,82 +246,19 @@ const styles = StyleSheet.create({
   },
   scrollContent: {
     paddingHorizontal: 16,
-    paddingBottom: 28,
+    paddingBottom: 20,
   },
-  sectionTitle: {
-    fontSize: 18,
-    fontWeight: "800",
-    color: "#1E40AF",
-    marginTop: 10,
-    marginBottom: 14,
-  },
-  loadingBox: {
-    paddingVertical: 36,
-    alignItems: "center",
-    gap: 10,
-  },
-  loadingText: {
-    fontSize: 14,
-    color: "#64748B",
-  },
-  emptyBox: {
-    padding: 24,
-    backgroundColor: "#FFFFFF",
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: "#E2E8F0",
-    alignItems: "center",
-  },
-  emptyText: {
-    fontSize: 14,
-    color: "#64748B",
-    textAlign: "center",
-  },
-  cardsWrap: {
+  imageGrid: {
     flexDirection: "row",
     flexWrap: "wrap",
     justifyContent: "space-between",
-    rowGap: 16,
-  },
-  cardWrapper: {
-    width: CARD_SIZE,
-    backgroundColor: "#FFFFFF",
-    borderRadius: 14,
-    overflow: "hidden",
-    borderWidth: 1,
-    borderColor: "#E2E8F0",
-    elevation: 2,
-    shadowColor: "#000",
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.08,
-    shadowRadius: 4,
+    marginVertical: 12,
+    rowGap: 12,
   },
   imageBox: {
-    width: "100%",
-    height: CARD_SIZE,
+    width: BOX_SIZE,
+    height: BOX_SIZE,
+    borderRadius: 12,
     backgroundColor: "#E5E7EB",
   },
-  captionBox: {
-    padding: 10,
-    alignItems: "center",
-  },
-  badgeText: {
-    fontSize: 11,
-    fontWeight: "700",
-    color: "#2563EB",
-    marginBottom: 2,
-  },
-  titleText: {
-    fontSize: 14,
-    fontWeight: "700",
-    color: "#1E293B",
-    textAlign: "center",
-  },
-  authorText: {
-    fontSize: 11.5,
-    color: "#64748B",
-    fontStyle: "italic",
-    marginTop: 2,
-  },
 });
-

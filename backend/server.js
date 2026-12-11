@@ -729,22 +729,22 @@ app.get('/api/am-thanh-bai-doc', (req, res) => {
 // (tuan_hoc_lop1, bai_hoc_lop1_phan1, chu_am_van, am_thanh_chu_am)
 // ============================================================
 
-// Danh sách tuần học lớp 1
+// Danh sách tuần học lớp 1 (khóa chính: so_tuan)
 app.get('/api/tuan-hoc-lop-1', (req, res) => {
-  const sql = 'SELECT id, so_tuan, ten_tuan, hinh_anh, thu_tu FROM tuan_hoc_lop1 ORDER BY thu_tu ASC, so_tuan ASC, id ASC';
+  const sql = 'SELECT so_tuan, so_tuan AS tuan_id, ten_tuan, hinh_anh, thu_tu FROM tuan_hoc_lop1 ORDER BY thu_tu ASC, so_tuan ASC';
   db.query(sql, (err, results) => {
     if (err) return res.status(500).json({ error: err.message });
     res.json(results);
   });
 });
 
-// Danh sách bài học lớp 1 theo tuần (hỗ trợ lọc theo tuan_id, so_tuan, hoặc id)
+// Danh sách bài học lớp 1 theo tuần (bai_hoc_lop1_phan1.tuan_id tham chiếu trực tiếp tới tuan_hoc_lop1.so_tuan)
 app.get('/api/baihoc-lop1', (req, res) => {
   const { tuan_id, so_tuan, id } = req.query;
   let sql = `
     SELECT bh.id, bh.tuan_id, bh.ten_bai_hoc, bh.hinh_anh_bai, bh.thu_tu, th.so_tuan, th.ten_tuan
     FROM bai_hoc_lop1_phan1 bh
-    LEFT JOIN tuan_hoc_lop1 th ON bh.tuan_id = th.id
+    LEFT JOIN tuan_hoc_lop1 th ON bh.tuan_id = th.so_tuan
     WHERE 1=1
   `;
   const params = [];
@@ -752,13 +752,10 @@ app.get('/api/baihoc-lop1', (req, res) => {
     sql += ' AND bh.id = ?';
     params.push(id);
   }
-  if (tuan_id) {
+  const weekKey = tuan_id || so_tuan;
+  if (weekKey) {
     sql += ' AND bh.tuan_id = ?';
-    params.push(tuan_id);
-  }
-  if (so_tuan) {
-    sql += ' AND th.so_tuan = ?';
-    params.push(so_tuan);
+    params.push(weekKey);
   }
   sql += ' ORDER BY bh.thu_tu ASC, bh.id ASC';
   db.query(sql, params, (err, results) => {
