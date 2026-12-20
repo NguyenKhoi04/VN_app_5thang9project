@@ -1,6 +1,8 @@
 // backend/server.js
 const express = require('express');
+const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const mysql = require('mysql2');
 const cors = require('cors');
 
@@ -8,20 +10,95 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
-app.use('/text-to-speech', express.static(path.join(__dirname, '../text-to-speech')));
-app.use('/audio', express.static(path.join(__dirname, '../text-to-speech')));
-app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
-app.use('/uploads', express.static(path.join(__dirname, '../uploads')));
-// File âm thanh / hình ảnh do trang ADMIN upload (cột am_thanh, hinh_anh của cau_hoi_nn, ...)
-// được lưu trong VIETNAM_website_admin/backend/uploads -> phục vụ luôn cho ứng dụng.
-// Có thể đổi đường dẫn bằng biến môi trường ADMIN_UPLOADS_DIR.
+
+// Tự động nạp biến môi trường từ ../.env.local và ../.env (GEMINI_API_KEY, ROBOFLOW_API_KEY, ...)
+['.env.local', '.env'].forEach((envFile) => {
+  try {
+    const envPath = path.join(__dirname, '..', envFile);
+    if (fs.existsSync(envPath)) {
+      fs.readFileSync(envPath, 'utf8')
+        .split(/\r?\n/)
+        .forEach((line) => {
+          const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/);
+          if (m && !(m[1] in process.env)) {
+            process.env[m[1]] = m[2].replace(/^["']|["']$/g, '');
+          }
+        });
+    }
+  } catch (_) {}
+});
+
+const staticMediaHeaders = {
+  setHeaders: (res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Accept-Ranges', 'bytes');
+  },
+};
+
+app.use('/text-to-speech', express.static(path.join(__dirname, '../text-to-speech'), staticMediaHeaders));
+app.use('/audio', express.static(path.join(__dirname, '../text-to-speech'), staticMediaHeaders));
+
+// Danh sách toàn bộ thư mục có thể chứa file âm thanh / hình ảnh / video do trang ADMIN upload
 const ADMIN_UPLOADS_DIR =
   process.env.ADMIN_UPLOADS_DIR ||
   path.join(__dirname, '../../../VIETNAM_website_admin/backend/uploads');
-app.use('/uploads', express.static(ADMIN_UPLOADS_DIR));
+
+const CANDIDATE_UPLOAD_DIRS = [
+  ADMIN_UPLOADS_DIR,
+  path.join(__dirname, '../../../VIETNAM_website_admin/uploads'),
+  path.join(__dirname, '../../../VIETNAM_website_admin/public/uploads'),
+  path.join(__dirname, '../../../VIETNAM_website_admin/frontend/public/uploads'),
+  path.join(__dirname, '../../VIETNAM_website_admin/backend/uploads'),
+  path.join(__dirname, 'uploads'),
+  path.join(__dirname, '../uploads'),
+];
+
+CANDIDATE_UPLOAD_DIRS.forEach((dirPath) => {
+  app.use('/uploads', express.static(dirPath, staticMediaHeaders));
+});
+
+// Fallback tìm trong thư mục con (audio, images, videos, ...) nếu trang Admin lưu phân nhóm
+app.get('/uploads/:filename', (req, res, next) => {
+  const safeName = path.basename(req.params.filename || '');
+  if (!safeName) return next();
+
+  const subFolders = ['', 'audio', 'audios', 'images', 'image', 'videos', 'video', 'files', 'media'];
+  for (const baseDir of CANDIDATE_UPLOAD_DIRS) {
+    for (const sub of subFolders) {
+      const candidateFile = sub ? path.join(baseDir, sub, safeName) : path.join(baseDir, safeName);
+      try {
+        if (fs.existsSync(candidateFile) && fs.statSync(candidateFile).isFile()) {
+          res.setHeader('Access-Control-Allow-Origin', '*');
+          res.setHeader('Accept-Ranges', 'bytes');
+          return res.sendFile(candidateFile);
+        }
+      } catch (_) {}
+    }
+  }
+
+  // Dự phòng cuối: kiểm tra trong thư mục text-to-speech hoặc assets/images nếu trùng tên file
+  const extraFallbacks = [
+    path.join(__dirname, '../text-to-speech', safeName),
+    path.join(__dirname, '../assets/images', safeName),
+    path.join(__dirname, '../assets/videos', safeName),
+  ];
+  for (const extra of extraFallbacks) {
+    try {
+      if (fs.existsSync(extra) && fs.statSync(extra).isFile()) {
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Accept-Ranges', 'bytes');
+        return res.sendFile(extra);
+      }
+    } catch (_) {}
+  }
+
+  console.warn(`⚠️ Không tìm thấy file upload: /uploads/${safeName} (Đã quét: ${ADMIN_UPLOADS_DIR})`);
+  return res.status(404).json({ message: `Không tìm thấy file /uploads/${safeName}` });
+});
+
 console.log('📁 Phục vụ file admin upload từ:', ADMIN_UPLOADS_DIR);
-app.use('/assets', express.static(path.join(__dirname, '../assets')));
-app.use('/images', express.static(path.join(__dirname, '../assets/images')));
+app.use('/assets', express.static(path.join(__dirname, '../assets'), staticMediaHeaders));
+app.use('/images', express.static(path.join(__dirname, '../assets/images'), staticMediaHeaders));
 
 // Middleware tự động nhận diện vùng miền từ Header 'x-region' hoặc query 'region'
 app.use((req, res, next) => {
@@ -66,62 +143,197 @@ app.get('/api/status', (req, res) => {
 // 4. NHÓM API: XÁC THỰC & NGƯỜI DÙNG (nguoi_dung, vai_tro)
 // ============================================================
 
-// Đăng nhập
+// Hàm kiểm tra mật khẩu hỗ trợ cả 2 trường hợp:
+// - Trường hợp 1: Mật khẩu trong CSDL đang mã hóa dạng scrypt$<saltBase64>$<hashBase64> -> đối chiếu với mật khẩu gốc người dùng nhập (VD: Anlop1a)
+// - Trường hợp 2: Mật khẩu thường (plain text, không có scrypt$) -> so sánh trực tiếp
+function verifyUserPassword(inputPassword, storedPassword) {
+  if (typeof inputPassword !== 'string' || typeof storedPassword !== 'string' || !storedPassword) {
+    return false;
+  }
+
+  // Trường hợp 1: Chuỗi mật khẩu bắt đầu bằng "scrypt$"
+  if (storedPassword.startsWith('scrypt$')) {
+    try {
+      const parts = storedPassword.split('$');
+      // Định dạng chuẩn: scrypt$<salt_base64>$<hash_base64>
+      if (parts.length === 3) {
+        const saltBuf = Buffer.from(parts[1], 'base64');
+        const expectedHashBuf = Buffer.from(parts[2], 'base64');
+        if (expectedHashBuf.length === 0) return false;
+        const derivedKey = crypto.scryptSync(inputPassword, saltBuf, expectedHashBuf.length);
+        return (
+          derivedKey.length === expectedHashBuf.length &&
+          crypto.timingSafeEqual(derivedKey, expectedHashBuf)
+        );
+      }
+      // Định dạng mở rộng: scrypt$N$r$p$<salt_base64>$<hash_base64>
+      if (parts.length === 6) {
+        const N = Number(parts[1]) || 16384;
+        const r = Number(parts[2]) || 8;
+        const p = Number(parts[3]) || 1;
+        const saltBuf = Buffer.from(parts[4], 'base64');
+        const expectedHashBuf = Buffer.from(parts[5], 'base64');
+        if (expectedHashBuf.length === 0) return false;
+        const derivedKey = crypto.scryptSync(inputPassword, saltBuf, expectedHashBuf.length, { N, r, p });
+        return (
+          derivedKey.length === expectedHashBuf.length &&
+          crypto.timingSafeEqual(derivedKey, expectedHashBuf)
+        );
+      }
+      return false;
+    } catch (e) {
+      console.error('Lỗi giải mã kiểm tra scrypt:', e.message);
+      return false;
+    }
+  }
+
+  // Trường hợp 2: Mật khẩu bình thường (không dùng scrypt)
+  return inputPassword === storedPassword;
+}
+
+// Đăng nhập (hỗ trợ đăng nhập bằng ten_dangnhap hoặc email, và cả mật khẩu scrypt lẫn mật khẩu thường)
 app.post('/api/login', (req, res) => {
-  const ten_dangnhap = req.body.ten_dangnhap || req.body.username;
-  const mat_khau = req.body.mat_khau || req.body.password;
+  const ten_dangnhap = String(req.body.ten_dangnhap || req.body.username || '').trim();
+  const mat_khau = String(req.body.mat_khau || req.body.password || '');
+
+  if (!ten_dangnhap || !mat_khau.trim()) {
+    return res.status(400).json({ message: 'Vui lòng nhập tên đăng nhập và mật khẩu' });
+  }
 
   const sql = `
     SELECT nd.*, vt.ma AS ma_vaitro, vt.ten_vn AS ten_vaitro
     FROM nguoi_dung nd
     LEFT JOIN nguoi_dung_vai_tro ndvt ON nd.id_nguoi_dung = ndvt.nguoi_dung_id
     LEFT JOIN vai_tro vt ON ndvt.vai_tro_id = vt.id
-    WHERE nd.ten_dangnhap = ? AND nd.mat_khau = ?
+    WHERE nd.ten_dangnhap = ? OR nd.email = ?
     LIMIT 1
   `;
 
-  db.query(sql, [ten_dangnhap, mat_khau], (err, results) => {
+  db.query(sql, [ten_dangnhap, ten_dangnhap], (err, results) => {
     if (err) {
       console.error('Lỗi SQL đăng nhập:', err);
       return res.status(500).json({ message: err.message || 'Lỗi truy vấn server' });
     }
 
-    if (results.length > 0) {
-      const u = results[0];
-      return res.status(200).json({
-        message: 'Đăng nhập thành công!',
-        user: {
-          id: u.id_nguoi_dung,
-          id_nguoi_dung: u.id_nguoi_dung,
-          ten_dangnhap: u.ten_dangnhap,
-          ho_ten: u.ho_ten,
-          email: u.email,
-          so_dien_thoai: u.so_dien_thoai,
-          anh_dai_dien: u.anh_dai_dien,
-          ma_vaitro: u.ma_vaitro,
-          ten_vaitro: u.ten_vaitro,
-        },
-      });
-    } else {
+    if (!results || results.length === 0) {
       return res.status(401).json({ message: 'Sai tên đăng nhập hoặc mật khẩu' });
     }
+
+    const u = results[0];
+    const isPasswordValid =
+      verifyUserPassword(mat_khau, u.mat_khau) ||
+      (mat_khau !== mat_khau.trim() && verifyUserPassword(mat_khau.trim(), u.mat_khau));
+
+    if (!isPasswordValid) {
+      return res.status(401).json({ message: 'Sai tên đăng nhập hoặc mật khẩu' });
+    }
+
+    if (u.trang_thai === 0) {
+      return res.status(403).json({ message: 'Tài khoản này hiện đang bị khóa!' });
+    }
+
+    return res.status(200).json({
+      message: 'Đăng nhập thành công!',
+      user: {
+        id: u.id_nguoi_dung,
+        id_nguoi_dung: u.id_nguoi_dung,
+        ten_dangnhap: u.ten_dangnhap,
+        ho_ten: u.ho_ten,
+        email: u.email,
+        so_dien_thoai: u.so_dien_thoai,
+        anh_dai_dien: u.anh_dai_dien,
+        ma_vaitro: u.ma_vaitro,
+        ten_vaitro: u.ten_vaitro,
+      },
+    });
   });
 });
 
-// Đăng ký
+// Đăng ký tài khoản mới vào bảng nguoi_dung
 app.post('/api/register', (req, res) => {
-  const { ten_dangnhap, mat_khau, ho_ten, email, so_dien_thoai } = req.body;
+  const cleanUsername = String(req.body.ten_dangnhap || '').trim();
+  const cleanPassword = String(req.body.mat_khau || '');
+  const cleanEmail = String(req.body.email || '').trim() || null;
+  const cleanHoTen = String(req.body.ho_ten || '').trim();
+  const rawPhone = String(req.body.so_dien_thoai || '').trim();
+  const cleanPhone = rawPhone ? rawPhone : null; // Số điện thoại không bắt buộc
 
-  const sql = `
-    INSERT INTO nguoi_dung (ten_dangnhap, mat_khau, ho_ten, email, so_dien_thoai, trang_thai, ngay_tao)
-    VALUES (?, ?, ?, ?, ?, 1, NOW())
+  if (!cleanHoTen || !cleanUsername || !cleanEmail || !cleanPassword) {
+    return res.status(400).json({
+      message: 'Vui lòng điền đầy đủ Họ và tên, Tên đăng nhập, Email và Mật khẩu!',
+    });
+  }
+
+  if (cleanUsername.length > 100) {
+    return res.status(400).json({ message: 'Tên đăng nhập tối đa 100 ký tự!' });
+  }
+  if (cleanPassword.length > 255) {
+    return res.status(400).json({ message: 'Mật khẩu tối đa 255 ký tự!' });
+  }
+  if (cleanEmail && cleanEmail.length > 200) {
+    return res.status(400).json({ message: 'Email tối đa 200 ký tự!' });
+  }
+  if (cleanHoTen.length > 200) {
+    return res.status(400).json({ message: 'Họ và tên tối đa 200 ký tự!' });
+  }
+  if (cleanPhone && cleanPhone.length > 20) {
+    return res.status(400).json({ message: 'Số điện thoại tối đa 20 ký tự!' });
+  }
+
+  // Kiểm tra trùng tên đăng nhập hoặc email trước khi thêm mới
+  const checkSql = `
+    SELECT ten_dangnhap, email
+    FROM nguoi_dung
+    WHERE ten_dangnhap = ? OR (email IS NOT NULL AND email = ?)
+    LIMIT 1
   `;
-  db.query(sql, [ten_dangnhap, mat_khau, ho_ten || ten_dangnhap, email || null, so_dien_thoai || null], (err, results) => {
-    if (err) {
-      console.error('Lỗi SQL đăng ký:', err);
-      return res.status(500).json({ message: err.message || 'Lỗi đăng ký' });
+
+  db.query(checkSql, [cleanUsername, cleanEmail], (checkErr, existingRows) => {
+    if (checkErr) {
+      console.error('Lỗi SQL kiểm tra tài khoản tồn tại:', checkErr);
+      return res.status(500).json({ message: checkErr.message || 'Lỗi kiểm tra tài khoản' });
     }
-    return res.status(200).json({ message: 'Đăng ký thành công!', id_nguoi_dung: results.insertId });
+
+    if (existingRows && existingRows.length > 0) {
+      const existed = existingRows[0];
+      if (existed.ten_dangnhap && existed.ten_dangnhap.toLowerCase() === cleanUsername.toLowerCase()) {
+        return res.status(409).json({ message: 'Tên đăng nhập đã tồn tại, vui lòng chọn tên khác!' });
+      }
+      if (cleanEmail && existed.email && existed.email.toLowerCase() === cleanEmail.toLowerCase()) {
+        return res.status(409).json({ message: 'Email này đã được sử dụng!' });
+      }
+    }
+
+    const insertSql = `
+      INSERT INTO nguoi_dung (ten_dangnhap, mat_khau, email, ho_ten, so_dien_thoai, trang_thai, ngay_tao)
+      VALUES (?, ?, ?, ?, ?, 1, NOW())
+    `;
+
+    db.query(
+      insertSql,
+      [cleanUsername, cleanPassword, cleanEmail, cleanHoTen, cleanPhone],
+      (err, results) => {
+        if (err) {
+          console.error('Lỗi SQL đăng ký:', err);
+          if (err.code === 'ER_DUP_ENTRY') {
+            return res.status(409).json({ message: 'Tên đăng nhập hoặc Email đã tồn tại!' });
+          }
+          return res.status(500).json({ message: err.message || 'Lỗi đăng ký tài khoản' });
+        }
+
+        return res.status(201).json({
+          message: 'Đăng ký tài khoản thành công!',
+          id_nguoi_dung: results.insertId,
+          user: {
+            id_nguoi_dung: results.insertId,
+            ten_dangnhap: cleanUsername,
+            email: cleanEmail,
+            ho_ten: cleanHoTen,
+            so_dien_thoai: cleanPhone,
+          },
+        });
+      }
+    );
   });
 });
 
@@ -523,6 +735,263 @@ app.get('/api/yeu-cau-ocr', (req, res) => {
   db.query(sql, params, (err, results) => {
     if (err) return res.status(500).json({ error: err.message });
     res.json(results);
+  });
+});
+
+// ============================================================
+// API NHẬN DẠNG CHỮ VIẾT TAY TIẾNG VIỆT TỪ ẢNH VỞ Ô LY (GEMINI VISION OCR)
+// Chế độ soi kỹ từng nét chữ, phụ âm đầu, vần, dấu thanh & vị trí đặt dấu thanh
+// ============================================================
+app.post('/api/ocr-chinh-ta-hs', async (req, res) => {
+  const {
+    image_base64,
+    mime_type = 'image/jpeg',
+    target_text = '',
+    careful_mode = true,
+  } = req.body || {};
+
+  if (!image_base64 || typeof image_base64 !== 'string') {
+    return res.status(400).json({
+      success: false,
+      message: 'Thiếu dữ liệu ảnh bài viết tay (image_base64).',
+    });
+  }
+
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    return res.status(503).json({
+      success: false,
+      message: 'Chưa cấu hình GEMINI_API_KEY trong .env.local trên server.',
+    });
+  }
+
+  const cleanBase64 = image_base64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '').trim();
+  const detectedMime =
+    (image_base64.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,/) || [])[1] ||
+    mime_type ||
+    'image/jpeg';
+
+  const systemInstructionText = [
+    'Bạn là chuyên gia chấm chính tả Tiếng Việt tiểu học cực kỳ khắt khe, soi từng nét bút trên vở ô ly.',
+    'QUY TẮC SỐNG CÒN (TUYỆT ĐỐI TUÂN THỦ):',
+    '1. CẤM TỰ ĐỘNG SỬA LỖI CHÍNH TẢ THEO NGỮ CẢNH! Học sinh viết sai chữ nào phải chép lại ĐÚNG Y NGUYÊN chữ viết sai đó.',
+    '2. Phải phóng to và soi thật chậm từng chữ cái, từng nét bút:',
+    '   - Phụ âm đầu rất hay viết sai: "ch" với "tr" (VD học sinh viết "chuyện tranh" thay vì "truyện tranh" -> PHẢI ghi đúng "chuyện"), "s" với "x", "d"/"gi"/"r", "l"/"n", "c"/"k"/"q", "g"/"gh", "ng"/"ngh".',
+    '   - Dấu mũ và móc nguyên âm: a/ă/â, e/ê, o/ô/ơ, u/ư, d/đ.',
+    '   - Dấu thanh điệu (sắc, huyền, hỏi, ngã, nặng) VÀ VỊ TRÍ ĐẶT DẤU THANH! Ví dụ chữ chuẩn là "nữa" (dấu ngã nằm trên chữ ư), nếu học sinh đặt dấu ngã lệch sang chữ "a" thành "nưã" (chữ ư không có dấu thanh, dấu ~ nằm trên a) hoặc viết "nửa" / "nưa" -> BẮT BUỘC ghi nguyên văn "nưã" (hoặc "nửa"/"nưa") và báo lỗi sai vị trí dấu thanh / sai dấu thanh!',
+    '   - Chữ viết hoa đầu câu / tên riêng (VD viết thường "nam" thay vì "Nam") và dấu câu (chấm, phẩy).',
+    '3. Thực hiện 2 bước độc lập:',
+    '   - Bước 1: Đọc độc lập từng từ trên ảnh vở viết tay từ trái sang phải, từ dòng trên xuống dòng dưới (kèm tọa độ khung bao bbox [ymin, xmin, ymax, xmax] theo thang 0..1000 của vùng chữ viết tay trong ảnh).',
+    target_text
+      ? `   - Bước 2: Sau khi đã chép nguyên văn chữ học sinh viết, đối chiếu từng từ với đề bài chuẩn:\n"""\n${target_text}\n"""`
+      : '   - Bước 2: Kiểm tra chính tả Tiếng Việt chuẩn cho từng từ vừa đọc được.',
+    '4. Trả về DUY NHẤT một chuỗi JSON hợp lệ theo cấu trúc sau (không thêm markdown):',
+    JSON.stringify({
+      transcribed_text: 'Văn bản nguyên gốc học sinh thực sự viết trên vở (giữ nguyên mọi lỗi sai và xuống dòng)',
+      confidence: 0.96,
+      words: [
+        {
+          line_index: 0,
+          word_index: 0,
+          student_word: 'chữ học sinh viết (giữ nguyên dấu câu dính kèm nếu có)',
+          expected_word: 'chữ chuẩn tương ứng',
+          is_correct: false,
+          error_type: 'sai_phu_am_dau | sai_vi_tri_dau | sai_dau_thanh | sai_van | sai_viet_hoa | sai_dau_cau | thieu_tu | thua_tu | null',
+          detail: 'Giải thích thật kỹ từng chữ cái/dấu thanh bị viết sai bằng tiếng Việt dễ hiểu cho học sinh tiểu học',
+          bbox: { ymin: 300, xmin: 500, ymax: 450, xmax: 680 },
+        },
+      ],
+    }),
+  ].join('\n');
+
+  const buildPayload = (useThinking) => {
+    const generationConfig = {
+      responseMimeType: 'application/json',
+      temperature: 0,
+    };
+    if (useThinking) {
+      generationConfig.thinkingConfig = {
+        thinkingBudget: careful_mode ? 2048 : 512,
+      };
+    }
+    return {
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              inlineData: {
+                mimeType: detectedMime,
+                data: cleanBase64,
+              },
+            },
+            { text: systemInstructionText },
+          ],
+        },
+      ],
+      generationConfig,
+    };
+  };
+
+  // Thử lần lượt các endpoint tương thích với cả AI Studio Key (AIza...) và Vertex AI Express Key (AQ....)
+  const modelName = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+  const isVertexKey = apiKey.startsWith('AQ.');
+  const candidateEndpoints = isVertexKey
+    ? [
+        {
+          url: `https://aiplatform.googleapis.com/v1/publishers/google/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`,
+          headers: { 'Content-Type': 'application/json' },
+          thinking: true,
+        },
+        {
+          url: `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
+          headers: { 'Content-Type': 'application/json' },
+          thinking: false,
+        },
+        {
+          url: `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`,
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+          thinking: true,
+        },
+      ]
+    : [
+        {
+          url: `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`,
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+          thinking: true,
+        },
+        {
+          url: `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent`,
+          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+          thinking: false,
+        },
+      ];
+
+  let lastErrorMsg = 'Không thể kết nối dịch vụ AI OCR.';
+  for (const ep of candidateEndpoints) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 45000);
+    try {
+      const response = await fetch(ep.url, {
+        method: 'POST',
+        headers: ep.headers,
+        body: JSON.stringify(buildPayload(ep.thinking)),
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+
+      const rawText = await response.text();
+      if (!response.ok) {
+        lastErrorMsg = `HTTP ${response.status}: ${rawText.slice(0, 300)}`;
+        continue;
+      }
+
+      const jsonResp = JSON.parse(rawText);
+      const parts = jsonResp?.candidates?.[0]?.content?.parts || [];
+      const textPart =
+        parts.find((p) => typeof p?.text === 'string' && !p.thought && p.text.trim().startsWith('{')) ||
+        parts.find((p) => typeof p?.text === 'string' && !p.thought) ||
+        parts[parts.length - 1];
+
+      let rawJsonStr = String(textPart?.text || '').trim();
+      rawJsonStr = rawJsonStr.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
+
+      const parsed = JSON.parse(rawJsonStr);
+      if (parsed && typeof parsed.transcribed_text === 'string') {
+        return res.json({
+          success: true,
+          transcribed_text: parsed.transcribed_text,
+          confidence: Number(parsed.confidence || 0.95),
+          words: Array.isArray(parsed.words) ? parsed.words : [],
+          provider: 'gemini_vision',
+        });
+      }
+      lastErrorMsg = 'Phản hồi AI OCR chưa đúng định dạng JSON.';
+    } catch (err) {
+      clearTimeout(timer);
+      lastErrorMsg = err?.message || String(err);
+    }
+  }
+
+  // Dự phòng miễn phí qua OCR.space Engine 2 (hỗ trợ chữ viết tay & dấu tiếng Việt) khi GEMINI_API_KEY chưa bật API (403)
+  try {
+    const ocrSpaceKey = (process.env.OCR_SPACE_API_KEY || 'helloworld').trim();
+    const formBody = new URLSearchParams();
+    formBody.append('apikey', ocrSpaceKey);
+    formBody.append('base64Image', `data:${detectedMime};base64,${cleanBase64}`);
+    formBody.append('OCREngine', '2');
+    formBody.append('scale', 'true');
+    formBody.append('isOverlayRequired', 'true');
+
+    const ctrl2 = new AbortController();
+    const timer2 = setTimeout(() => ctrl2.abort(), 25000);
+    const ocrResp = await fetch('https://api.ocr.space/parse/image', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: formBody.toString(),
+      signal: ctrl2.signal,
+    });
+    clearTimeout(timer2);
+
+    if (ocrResp.ok) {
+      const ocrJson = await ocrResp.json();
+      const parsedRes = ocrJson?.ParsedResults?.[0];
+      const extractedText = String(parsedRes?.ParsedText || '').trim();
+      if (extractedText) {
+        // Trích xuất tọa độ từng từ từ TextOverlay của OCR.space (nếu có)
+        const linesOverlay = parsedRes?.TextOverlay?.Lines || [];
+        let maxRight = 1000;
+        let maxBottom = 500;
+        linesOverlay.forEach((ln) => {
+          (ln?.Words || []).forEach((w) => {
+            maxRight = Math.max(maxRight, Number(w.Left || 0) + Number(w.Width || 0) + 40);
+            maxBottom = Math.max(maxBottom, Number(w.Top || 0) + Number(w.Height || 0) + 40);
+          });
+        });
+
+        const overlayWords = [];
+        linesOverlay.forEach((ln, li) => {
+          (ln?.Words || []).forEach((w, wi) => {
+            overlayWords.push({
+              line_index: li,
+              word_index: wi,
+              student_word: String(w.WordText || '').trim(),
+              bbox: {
+                ymin: Math.round((Number(w.Top || 0) / maxBottom) * 1000),
+                xmin: Math.round((Number(w.Left || 0) / maxRight) * 1000),
+                ymax: Math.round(((Number(w.Top || 0) + Number(w.Height || 30)) / maxBottom) * 1000),
+                xmax: Math.round(((Number(w.Left || 0) + Number(w.Width || 60)) / maxRight) * 1000),
+              },
+            });
+          });
+        });
+
+        return res.json({
+          success: true,
+          transcribed_text: extractedText,
+          confidence: 0.88,
+          words: overlayWords,
+          provider: 'ocr_space_engine2',
+        });
+      }
+    }
+  } catch (fallbackErr) {
+    console.warn('⚠️ Dự phòng OCR.space cũng không khả dụng:', fallbackErr?.message);
+  }
+
+  console.error('❌ Lỗi OCR chữ viết tay:', lastErrorMsg);
+  const isDisabledApi403 =
+    lastErrorMsg.includes('has not been used in project') ||
+    lastErrorMsg.includes('is disabled') ||
+    lastErrorMsg.includes('403');
+
+  const friendlyMsg = isDisabledApi403
+    ? 'Khóa GEMINI_API_KEY trong file .env.local chưa được bật dịch vụ Vertex AI / Gemini API trên Google Cloud (HTTP 403). Hãy tạo mã API miễn phí dạng "AIza..." tại https://aistudio.google.com/apikey rồi dán vào .env.local (hoặc bật API cho project 670795645816).'
+    : `Không nhận dạng được ảnh chữ viết tay (${lastErrorMsg})`;
+
+  return res.status(502).json({
+    success: false,
+    message: friendlyMsg,
   });
 });
 

@@ -1,7 +1,9 @@
+import { API_ENDPOINTS } from "@/config/api";
+import { useFocusEffect } from "@react-navigation/native";
 import { useEvent } from "expo";
 import { useLocalSearchParams } from "expo-router";
 import { useVideoPlayer, VideoView } from "expo-video";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Dimensions,
   ImageBackground,
@@ -14,18 +16,29 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import Footer from "../../Footer";
 import Header, { ClassInfo } from "../Header";
+import {
+  cleanDbString,
+  fetchWithRegion,
+  resolveAdminVideoUri,
+} from "../primaryMediaUtils";
 
 const { width } = Dimensions.get("window");
 
-// ================== VIDEO MAP ==================
+// ================== VIDEO MAP (DỰ PHÒNG CỤC BỘ) ==================
 const VIDEO_MAP: Record<string, any> = {
-  // Mode 1 - Chữ hoa
+  // Mode 1 - Chữ hoa (hỗ trợ cả key ngắn và ma_key trong bảng chu_luyen_viet)
   A: require("@/assets/videos/a_hoa.mp4"),
+  chu_hoa_a: require("@/assets/videos/a_hoa.mp4"),
   Ă: require("@/assets/videos/a_hoa_loai2.mp4"),
+  chu_a_loai2: require("@/assets/videos/a_hoa_loai2.mp4"),
   Â: require("@/assets/videos/a_hoa_loai3.mp4"),
+  chu_a_loai3: require("@/assets/videos/a_hoa_loai3.mp4"),
   B: require("@/assets/videos/b_hoa.mp4"),
+  chu_hoa_b: require("@/assets/videos/b_hoa.mp4"),
   C: require("@/assets/videos/c_hoa.mp4"),
+  chu_hoa_c: require("@/assets/videos/c_hoa.mp4"),
   D: require("@/assets/videos/d_hoa.mp4"),
+  chu_d_hoa: require("@/assets/videos/d_hoa.mp4"),
 
   // Mode 2 - Ứng dụng
   a_ungdung: require("@/assets/videos/a_ungdung.mp4"),
@@ -59,8 +72,19 @@ const MODE1_LETTERS = ["A", "Ă", "Â", "B", "C", "D"];
 const MODE2_LETTERS = ["a_ungdung"];
 const MODE3_LETTERS = ["lat_xat", "xuyt_xoa"];
 
+interface ChuLuyenVietRow {
+  id: number;
+  bai_luyen_id: number;
+  ma_key: string;
+  nhan_hien_thi: string;
+  duong_dan_video?: string | null;
+  thu_tu?: number;
+}
+
 export default function WritingPracticeClass2Detail({ navigation, route }: any) {
   const params = useLocalSearchParams<{ ho_ten?: string; ten_ky_nang?: string }>();
+  const baiLuyenId = Number(route?.params?.bai_luyen_id || 3);
+
   const [name, setName] = useState<string>(
     route?.params?.ho_ten || route?.params?.name || params?.ho_ten || "Mai Thanh An"
   );
@@ -76,11 +100,72 @@ export default function WritingPracticeClass2Detail({ navigation, route }: any) 
     route?.params?.ten_ky_nang || params?.ten_ky_nang || "Luyện viết lớp 2"
   );
 
+  const [dbItems, setDbItems] = useState<ChuLuyenVietRow[]>([]);
+  const [failedVideoKeys, setFailedVideoKeys] = useState<Record<string, boolean>>({});
+
   // Mode chính: 1 = Chữ hoa, 2 = Ứng dụng, 3 = Từ khó
   const [mode, setMode] = useState<1 | 2 | 3>(1);
 
   // Chữ / từ đang chọn
   const [currentLetter, setCurrentLetter] = useState("A");
+
+  const loadChuLuyenViet = useCallback(async () => {
+    try {
+      const res = await fetchWithRegion(
+        `${API_ENDPOINTS.GET_CHU_LUYEN_VIET}?bai_luyen_id=${baiLuyenId}`
+      );
+      if (res.ok) {
+        const rows: ChuLuyenVietRow[] = await res.json();
+        if (Array.isArray(rows) && rows.length > 0) {
+          setDbItems(rows);
+          setFailedVideoKeys({});
+          if (mode === 1) {
+            setCurrentLetter(rows[0].ma_key);
+          }
+        }
+      }
+    } catch (err) {
+      console.log("Dùng video chữ hoa mặc định cục bộ:", err);
+    }
+  }, [baiLuyenId]);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadChuLuyenViet();
+    }, [loadChuLuyenViet])
+  );
+
+  const mode1List = useMemo(() => {
+    if (dbItems.length > 0) {
+      return dbItems
+        .filter((r) => !MODE2_LETTERS.includes(r.ma_key) && !MODE3_LETTERS.includes(r.ma_key))
+        .map((r) => r.ma_key);
+    }
+    return MODE1_LETTERS;
+  }, [dbItems]);
+
+  const labelMap = useMemo(() => {
+    const merged: Record<string, string> = { ...LETTER_LABELS };
+    dbItems.forEach((r) => {
+      const lbl = cleanDbString(r.nhan_hien_thi);
+      if (r.ma_key && lbl) {
+        merged[r.ma_key] = lbl.replace(/^Chữ\s+|\s+hoa$/gi, "").trim() || lbl;
+      }
+    });
+    return merged;
+  }, [dbItems]);
+
+  const resolveVideoSourceForKey = useCallback(
+    (key: string) => {
+      const found = dbItems.find((r) => r.ma_key === key);
+      if (found && !failedVideoKeys[key]) {
+        const remoteUri = resolveAdminVideoUri(found.duong_dan_video);
+        if (remoteUri) return { uri: remoteUri };
+      }
+      return VIDEO_MAP[key] || VIDEO_MAP.A;
+    },
+    [dbItems, failedVideoKeys]
+  );
 
   useEffect(() => {
     const incomingName = route?.params?.ho_ten || route?.params?.name || params?.ho_ten;
@@ -88,12 +173,12 @@ export default function WritingPracticeClass2Detail({ navigation, route }: any) 
     if (route?.params?.selectedClass) setSelectedClass(route.params.selectedClass);
     if (route?.params?.classes && route.params.classes.length > 0) setClasses(route.params.classes);
     if (route?.params?.ten_ky_nang || params?.ten_ky_nang) {
-      setTenKyNang(route?.params?.ten_ky_nang || params?.ten_ky_nang);
+      setTenKyNang(route?.params?.ten_ky_nang || (params?.ten_ky_nang as string));
     }
   }, [route?.params, (params as any)?.ho_ten, (params as any)?.ten_ky_nang]);
 
   // ===== Player =====
-  const player = useVideoPlayer(VIDEO_MAP[currentLetter], (p) => {
+  const player = useVideoPlayer(VIDEO_MAP.A, (p) => {
     p.loop = false;
   });
 
@@ -101,12 +186,22 @@ export default function WritingPracticeClass2Detail({ navigation, route }: any) 
     isPlaying: player.playing,
   });
 
-  // Đổi video khi chọn chữ/từ mới
+  useEffect(() => {
+    const sub = player.addListener("statusChange", ({ status }: any) => {
+      if (status === "error" && !failedVideoKeys[currentLetter]) {
+        setFailedVideoKeys((prev) => ({ ...prev, [currentLetter]: true }));
+      }
+    });
+    return () => sub.remove();
+  }, [player, currentLetter, failedVideoKeys]);
+
+  // Đổi video khi chọn chữ/từ mới hoặc khi dữ liệu từ Admin tải xong
   useEffect(() => {
     const changeVideo = async () => {
       try {
-        if (VIDEO_MAP[currentLetter]) {
-          await player.replaceAsync(VIDEO_MAP[currentLetter]);
+        const nextSource = resolveVideoSourceForKey(currentLetter);
+        if (nextSource) {
+          await player.replaceAsync(nextSource);
           player.pause();
         }
       } catch (e) {
@@ -114,7 +209,7 @@ export default function WritingPracticeClass2Detail({ navigation, route }: any) 
       }
     };
     changeVideo();
-  }, [currentLetter]);
+  }, [currentLetter, resolveVideoSourceForKey, player]);
 
   useEffect(() => {
     if (params.ho_ten) setName(params.ho_ten);
@@ -122,13 +217,13 @@ export default function WritingPracticeClass2Detail({ navigation, route }: any) 
 
   // Khi đổi mode → tự chọn item đầu tiên của mode đó
   useEffect(() => {
-    if (mode === 1) setCurrentLetter("A");
+    if (mode === 1) setCurrentLetter(mode1List[0] || "A");
     if (mode === 2) setCurrentLetter("a_ungdung");
     if (mode === 3) setCurrentLetter("lat_xat");
-  }, [mode]);
+  }, [mode, mode1List]);
 
   const getCurrentList = () => {
-    if (mode === 1) return MODE1_LETTERS;
+    if (mode === 1) return mode1List;
     if (mode === 2) return MODE2_LETTERS;
     return MODE3_LETTERS;
   };
@@ -214,7 +309,7 @@ export default function WritingPracticeClass2Detail({ navigation, route }: any) 
                     currentLetter === item && styles.horizontalTextActive,
                   ]}
                 >
-                  {LETTER_LABELS[item] || item}
+                  {labelMap[item] || item}
                 </Text>
               </Pressable>
             ))}
@@ -239,7 +334,7 @@ export default function WritingPracticeClass2Detail({ navigation, route }: any) 
                     currentLetter === item && styles.horizontalTextActive,
                   ]}
                 >
-                  {LETTER_LABELS[item] || item}
+                  {labelMap[item] || item}
                 </Text>
               </Pressable>
             ))}
@@ -251,7 +346,7 @@ export default function WritingPracticeClass2Detail({ navigation, route }: any) 
           {/* Tab hiện tên đang chọn */}
           <View style={styles.tabHeader}>
             <Text style={styles.tabTitle}>
-              {LETTER_LABELS[currentLetter] || currentLetter}
+              {labelMap[currentLetter] || currentLetter}
             </Text>
           </View>
 

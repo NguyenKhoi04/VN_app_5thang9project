@@ -5,6 +5,7 @@ import { useLocalSearchParams } from "expo-router";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Dimensions,
+  Image,
   ImageBackground,
   Modal,
   Pressable,
@@ -20,6 +21,8 @@ import {
   cleanDbString,
   fetchWithRegion,
   playAdminOrFallbackAudio,
+  resolveAdminImageUri,
+  stopSharedAdminAudio,
 } from "./primaryMediaUtils";
 
 const { width } = Dimensions.get("window");
@@ -191,6 +194,7 @@ export default function DynamicBaiDocLesson({
   const [openAnswers, setOpenAnswers] = useState<Record<number, boolean>>({});
   const [showExplain, setShowExplain] = useState<boolean>(false);
   const [explainItem, setExplainItem] = useState<TuKhoRow | null>(null);
+  const [docImageFailed, setDocImageFailed] = useState<boolean>(false);
 
   useEffect(() => {
     const incomingName = route?.params?.ho_ten || route?.params?.name || params?.ho_ten;
@@ -232,6 +236,7 @@ export default function DynamicBaiDocLesson({
 
       if (!targetDoc) return;
       setDoc(targetDoc);
+      setDocImageFailed(false);
 
       const docId = targetDoc.id;
       const [doanRes, tuKhoRes, cauHoiRes, amThanhRes] = await Promise.all([
@@ -249,14 +254,8 @@ export default function DynamicBaiDocLesson({
       if (tuKhoRes && tuKhoRes.ok) {
         const tkArr = await tuKhoRes.json();
         if (Array.isArray(tkArr) && tkArr.length > 0) {
-          // Chỉ giữ từ khó thực sự xuất hiện trong nội dung bài để không hiện nhầm bài khác
-          const fullLower = (targetDoc.noi_dung_day_du || "").toLowerCase();
-          const matchedInText = tkArr.filter((tk: TuKhoRow) => {
-            const w1 = (tk.tu || "").trim().toLowerCase();
-            const w2 = (tk.tu_goc || "").trim().toLowerCase();
-            return (w1 && fullLower.includes(w1)) || (w2 && fullLower.includes(w2));
-          });
-          setTuKhoList(matchedInText);
+          // Giữ đầy đủ toàn bộ từ khó & file âm thanh Admin đã cấu hình cho bài đọc này
+          setTuKhoList(tkArr);
         } else if (docId === 1) {
           setTuKhoList(DEFAULT_TU_KHO_DOC_1);
         } else {
@@ -281,8 +280,16 @@ export default function DynamicBaiDocLesson({
   useFocusEffect(
     useCallback(() => {
       loadAllBaiDocData();
+      return () => {
+        stopSharedAdminAudio();
+      };
     }, [loadAllBaiDocData])
   );
+
+  const docIllustrationUri = useMemo(() => {
+    if (docImageFailed || !doc?.hinh_anh_bai) return null;
+    return resolveAdminImageUri(doc.hinh_anh_bai);
+  }, [doc?.hinh_anh_bai, docImageFailed]);
 
   const effectiveParagraphs = useMemo<DoanVanRow[]>(() => {
     if (doanList.length > 0) return doanList;
@@ -326,19 +333,27 @@ export default function DynamicBaiDocLesson({
 
   const handlePlayParagraphAudio = (para: DoanVanRow, index: number) => {
     if (!doc) return;
+    const soDoanNum = Number(para.so_doan || index + 1);
+    const doanAudioRows = amThanhList.filter((a) => a.loai === "doan");
     const matched =
-      amThanhList.find(
-        (a) => a.loai === "doan" && para.id > 0 && Number(a.doan_id) === Number(para.id)
+      doanAudioRows.find(
+        (a) => para.id > 0 && Number(a.doan_id) === Number(para.id)
       ) ||
-      amThanhList.find(
-        (a) => a.loai === "doan" && cleanDbString(a.ma_key) === `doan${para.so_doan || index + 1}`
-      );
+      doanAudioRows.find((a) => Number(a.doan_id) === soDoanNum) ||
+      doanAudioRows.find(
+        (a) =>
+          cleanDbString(a.ma_key) === `doan${soDoanNum}` ||
+          cleanDbString(a.ma_key) === `bai${doc.id}_doan${soDoanNum}`
+      ) ||
+      doanAudioRows[index] ||
+      null;
+
     const dbPath = cleanDbString(matched?.duong_dan);
     const maKey = cleanDbString(matched?.ma_key);
-    const docSpecificKey = `bai${doc.id}_doan${para.so_doan || index + 1}`;
+    const docSpecificKey = `bai${doc.id}_doan${soDoanNum}`;
     const localFallback =
       LOCAL_BAIDOC_AUDIO_MAP[docSpecificKey] ||
-      (doc.id === 2 && maKey ? LOCAL_BAIDOC_AUDIO_MAP[maKey] : null) ||
+      (maKey ? LOCAL_BAIDOC_AUDIO_MAP[maKey] : null) ||
       null;
 
     playAdminOrFallbackAudio(dbPath, localFallback, para.noi_dung);
@@ -499,6 +514,15 @@ export default function DynamicBaiDocLesson({
 
                 <Text style={styles.title}>{doc.ten_bai}</Text>
 
+                {docIllustrationUri && (
+                  <Image
+                    source={{ uri: docIllustrationUri }}
+                    style={styles.articleIllustration}
+                    resizeMode="contain"
+                    onError={() => setDocImageFailed(true)}
+                  />
+                )}
+
                 {rawFullLines.map((line, idx) => (
                   <Text
                     key={idx}
@@ -526,6 +550,15 @@ export default function DynamicBaiDocLesson({
 
                 <Text style={styles.title}>{doc.ten_bai}</Text>
 
+                {docIllustrationUri && (
+                  <Image
+                    source={{ uri: docIllustrationUri }}
+                    style={styles.articleIllustration}
+                    resizeMode="contain"
+                    onError={() => setDocImageFailed(true)}
+                  />
+                )}
+
                 {rawFullLines.map((line, idx) => (
                   <Text
                     key={idx}
@@ -538,6 +571,28 @@ export default function DynamicBaiDocLesson({
 
                 {cleanDbString(doc.tac_gia) && (
                   <Text style={styles.author}>({doc.tac_gia})</Text>
+                )}
+
+                {mode === "tu_kho" && tuKhoList.length > 0 && (
+                  <View style={styles.tuKhoChipsCard}>
+                    <Text style={styles.tuKhoChipsHeader}>
+                      📌 Chạm vào từ khó để nghe phát âm & xem giải nghĩa:
+                    </Text>
+                    <View style={styles.tuKhoChipsRow}>
+                      {tuKhoList.map((tk) => (
+                        <Pressable
+                          key={tk.id}
+                          style={({ pressed }) => [
+                            styles.tuKhoChip,
+                            pressed && styles.pressed,
+                          ]}
+                          onPress={() => handleOpenTuKho(tk)}
+                        >
+                          <Text style={styles.tuKhoChipText}>🔊 {tk.tu}</Text>
+                        </Pressable>
+                      ))}
+                    </View>
+                  </View>
                 )}
               </View>
             )}
@@ -669,7 +724,27 @@ export default function DynamicBaiDocLesson({
       <Modal visible={showExplain} transparent animationType="fade">
         <View style={styles.modalOverlay}>
           <View style={styles.modalBox}>
-            <Text style={styles.modalTitle}>{explainItem?.tu}</Text>
+            <View style={styles.modalTitleRow}>
+              <Text style={styles.modalTitle}>{explainItem?.tu}</Text>
+              {explainItem && (
+                <Pressable
+                  style={styles.modalListenBtn}
+                  onPress={() => {
+                    const dbPath = cleanDbString(explainItem.am_thanh);
+                    const maKey = cleanDbString(explainItem.ma_key);
+                    const localFallback = maKey ? LOCAL_BAIDOC_AUDIO_MAP[maKey] : null;
+                    playAdminOrFallbackAudio(dbPath, localFallback, explainItem.tu);
+                  }}
+                >
+                  <Text style={styles.modalListenText}>🔊 Nghe</Text>
+                </Pressable>
+              )}
+            </View>
+            {cleanDbString(explainItem?.chu_thich_vung_mien) && (
+              <Text style={styles.regionNoteText}>
+                {explainItem?.chu_thich_vung_mien}
+              </Text>
+            )}
             <Text style={styles.modalContent}>{explainItem?.giai_thich}</Text>
             <Pressable
               style={styles.closeBtn}
@@ -786,6 +861,70 @@ const styles = StyleSheet.create({
     marginTop: 16,
     marginBottom: 16,
     color: "#1E3A8A",
+  },
+  articleIllustration: {
+    width: "100%",
+    height: 175,
+    borderRadius: 12,
+    marginBottom: 14,
+    backgroundColor: "#F8FAFC",
+  },
+  tuKhoChipsCard: {
+    marginTop: 16,
+    padding: 12,
+    backgroundColor: "#FEF2F2",
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: "#FECACA",
+  },
+  tuKhoChipsHeader: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: "#991B1B",
+    marginBottom: 8,
+  },
+  tuKhoChipsRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 8,
+  },
+  tuKhoChip: {
+    backgroundColor: "#FFFFFF",
+    borderWidth: 1,
+    borderColor: "#FCA5A5",
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 16,
+  },
+  tuKhoChipText: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: "#DC2626",
+  },
+  modalTitleRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 10,
+  },
+  modalListenBtn: {
+    backgroundColor: "#EFF6FF",
+    borderWidth: 1,
+    borderColor: "#93C5FD",
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 14,
+  },
+  modalListenText: {
+    fontSize: 14,
+    fontWeight: "700",
+    color: "#1D4ED8",
+  },
+  regionNoteText: {
+    fontSize: 13,
+    fontStyle: "italic",
+    color: "#2563EB",
+    marginBottom: 8,
   },
   paragraph: {
     flex: 1,

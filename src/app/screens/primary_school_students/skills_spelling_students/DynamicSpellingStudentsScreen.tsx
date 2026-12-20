@@ -12,6 +12,9 @@ import {
   Alert,
   Image,
   ImageBackground,
+  Keyboard,
+  KeyboardAvoidingView,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -25,6 +28,7 @@ import Footer from "../../Footer";
 import Header, { ClassInfo } from "../Header";
 import {
   cleanDbString,
+  ensurePrimaryAudioMode,
   fetchWithRegion,
   resolveAdminAudioSource,
 } from "../primaryMediaUtils";
@@ -45,9 +49,49 @@ interface WordError {
   wordIndex: number;
   wrongWord: string;
   correctWord: string;
+  errorType?: string;
+  detail: string;
   boxTopRatio: number;
   boxLeftRatio: number;
   boxWidthRatio: number;
+  boxHeightRatio?: number;
+}
+
+interface CharCheckCell {
+  char: string;
+  ok: boolean;
+}
+
+interface InspectedWordToken {
+  index: number;
+  lineIndex: number;
+  wordIndexInLine: number;
+  studentWord: string;
+  expectedWord: string;
+  isCorrect: boolean;
+  errorType: string | null;
+  detail: string;
+  charCells: CharCheckCell[];
+  boxTopRatio?: number;
+  boxLeftRatio?: number;
+  boxWidthRatio?: number;
+  boxHeightRatio?: number;
+}
+
+interface OcrWordFromAi {
+  line_index?: number;
+  word_index?: number;
+  student_word?: string;
+  expected_word?: string;
+  is_correct?: boolean;
+  error_type?: string | null;
+  detail?: string;
+  bbox?: {
+    ymin?: number;
+    xmin?: number;
+    ymax?: number;
+    xmax?: number;
+  } | null;
 }
 
 interface ScoringResult {
@@ -60,13 +104,361 @@ interface ScoringResult {
   recognizedText: string;
   hasErrors: boolean;
   errors: WordError[];
+  tokens: InspectedWordToken[];
 }
+
+// ============================================================
+// BỘ PHÂN TÍCH TỪNG CHỮ CÁI, PHỤ ÂM ĐẦU, VẦN & VỊ TRÍ DẤU THANH TIẾNG VIỆT
+// ============================================================
+const TONE_MARKS_MAP: Record<string, string> = {
+  "\u0301": "sắc (´)",
+  "\u0300": "huyền (`)",
+  "\u0309": "hỏi (?)",
+  "\u0303": "ngã (~)",
+  "\u0323": "nặng (.)",
+};
+const TONE_REGEX = /[\u0301\u0300\u0309\u0303\u0323]/g;
+
+const VN_INITIALS = [
+  "ngh",
+  "ng",
+  "nh",
+  "ch",
+  "gh",
+  "gi",
+  "kh",
+  "ph",
+  "qu",
+  "th",
+  "tr",
+  "b",
+  "c",
+  "d",
+  "đ",
+  "g",
+  "h",
+  "k",
+  "l",
+  "m",
+  "n",
+  "p",
+  "r",
+  "s",
+  "t",
+  "v",
+  "x",
+];
+
+const splitTokenPunctuation = (raw: string) => {
+  const trimmed = (raw || "").trim().normalize("NFC");
+  const m = trimmed.match(/^([("'“”‘’«»]*)([^.,!?;:"'“”‘’()«»]+)([.,!?;:"'“”‘’()«»]*)$/);
+  if (!m) {
+    return { lead: "", core: trimmed.replace(/[.,!?;:"'“”()]/g, ""), trail: "" };
+  }
+  return {
+    lead: m[1] || "",
+    core: (m[2] || "").normalize("NFC"),
+    trail: m[3] || "",
+  };
+};
+
+const decomposeVietnameseSyllable = (coreWord: string) => {
+  const lower = coreWord.toLowerCase().normalize("NFC");
+  const chars = Array.from(lower);
+  let detectedTone = "ngang (không dấu)";
+  let toneCharIndex = -1;
+  let toneMarkedLetter = "";
+
+  const baseCharsWithoutTone = chars.map((ch, idx) => {
+    const nfd = ch.normalize("NFD");
+    const toneMatch = nfd.match(TONE_REGEX);
+    if (toneMatch && toneMatch[0]) {
+      detectedTone = TONE_MARKS_MAP[toneMatch[0]] || toneMatch[0];
+      toneCharIndex = idx;
+    }
+    const stripped = nfd.replace(TONE_REGEX, "").normalize("NFC");
+    if (toneMatch) toneMarkedLetter = stripped;
+    return stripped;
+  });
+
+  const noToneWord = baseCharsWithoutTone.join("");
+  const asciiOnly = lower
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d");
+
+  let initial = "";
+  for (const init of VN_INITIALS) {
+    if (noToneWord.startsWith(init) && noToneWord.length > init.length) {
+      initial = init;
+      break;
+    }
+  }
+  const rimeWithTone = lower.slice(initial.length);
+  const rimeNoTone = noToneWord.slice(initial.length);
+
+  return {
+    lower,
+    noToneWord,
+    asciiOnly,
+    initial,
+    rimeWithTone,
+    rimeNoTone,
+    detectedTone,
+    toneCharIndex,
+    toneMarkedLetter,
+  };
+};
+
+const buildCharDiffCells = (studentRaw: string, expectedRaw: string): CharCheckCell[] => {
+  const sChars = Array.from((studentRaw || "").normalize("NFC"));
+  const eChars = Array.from((expectedRaw || "").normalize("NFC"));
+  if (sChars.length === 0) {
+    return [{ char: "∅", ok: false }];
+  }
+  return sChars.map((ch, idx) => ({
+    char: ch,
+    ok: idx < eChars.length && ch === eChars[idx],
+  }));
+};
+
+const analyzeVietnameseWordDifference = (
+  studentRaw: string,
+  expectedRaw: string
+): {
+  isExact: boolean;
+  errorType: string | null;
+  detail: string;
+  penalty: number;
+} => {
+  const sNorm = (studentRaw || "").trim().normalize("NFC");
+  const eNorm = (expectedRaw || "").trim().normalize("NFC");
+
+  if (!sNorm && eNorm) {
+    return {
+      isExact: false,
+      errorType: "thieu_tu",
+      detail: `Bỏ sót chữ "${eNorm}" trong câu.`,
+      penalty: 0.5,
+    };
+  }
+  if (sNorm && !eNorm) {
+    return {
+      isExact: false,
+      errorType: "thua_tu",
+      detail: `Viết dư chữ "${sNorm}" không có trong đề bài.`,
+      penalty: 0.5,
+    };
+  }
+
+  const sParts = splitTokenPunctuation(sNorm);
+  const eParts = splitTokenPunctuation(eNorm);
+
+  // 1. Kiểm tra phần chữ cốt lõi trước
+  if (sParts.core !== eParts.core) {
+    // Khác mỗi chữ Hoa / chữ thường (VD: nam vs Nam)
+    if (sParts.core.toLowerCase() === eParts.core.toLowerCase()) {
+      return {
+        isExact: false,
+        errorType: "sai_viet_hoa",
+        detail: `Lỗi viết hoa: viết "${sParts.core}" thay vì viết hoa "${eParts.core}".`,
+        penalty: 0.25,
+      };
+    }
+
+    const sDec = decomposeVietnameseSyllable(sParts.core);
+    const eDec = decomposeVietnameseSyllable(eParts.core);
+
+    // 2. Cùng toàn bộ chữ cái & cùng dấu thanh nhưng ĐẶT SAI VỊ TRÍ DẤU (VD: "nưã" vs "nữa")
+    if (
+      sDec.noToneWord === eDec.noToneWord &&
+      sDec.detectedTone === eDec.detectedTone &&
+      sDec.toneCharIndex !== eDec.toneCharIndex
+    ) {
+      return {
+        isExact: false,
+        errorType: "sai_vi_tri_dau",
+        detail: `Đặt sai vị trí dấu ${eDec.detectedTone}: dấu đặt trên chữ "${sDec.toneMarkedLetter}" ("${sParts.core}"), chuẩn phải đặt trên chữ "${eDec.toneMarkedLetter}" ("${eParts.core}").`,
+        penalty: 0.5,
+      };
+    }
+
+    // 3. Cùng chữ cái gốc, chỉ sai hoặc thiếu dấu thanh điệu (VD: "nửa" / "nưa" vs "nữa")
+    if (sDec.noToneWord === eDec.noToneWord && sDec.detectedTone !== eDec.detectedTone) {
+      if (sDec.detectedTone.startsWith("ngang")) {
+        return {
+          isExact: false,
+          errorType: "sai_dau_thanh",
+          detail: `Thiếu dấu thanh: viết "${sParts.core}" (thiếu dấu ${eDec.detectedTone} của chữ "${eParts.core}").`,
+          penalty: 0.5,
+        };
+      }
+      return {
+        isExact: false,
+        errorType: "sai_dau_thanh",
+        detail: `Sai dấu thanh: viết dấu ${sDec.detectedTone} ("${sParts.core}") thay vì dấu ${eDec.detectedTone} ("${eParts.core}").`,
+        penalty: 0.5,
+      };
+    }
+
+    // 4. Cùng vần + dấu thanh nhưng SAI PHỤ ÂM ĐẦU (VD: "chuyện" vs "truyện", "xinh" vs "sinh")
+    if (
+      sDec.initial !== eDec.initial &&
+      sDec.rimeWithTone &&
+      sDec.rimeWithTone === eDec.rimeWithTone
+    ) {
+      return {
+        isExact: false,
+        errorType: "sai_phu_am_dau",
+        detail: `Sai phụ âm đầu: viết "${sDec.initial || "∅"}" ("${sParts.core}") thay vì phụ âm "${eDec.initial || "∅"}" ("${eParts.core}").`,
+        penalty: 0.5,
+      };
+    }
+
+    // 5. Cùng chữ không dấu ASCII nhưng thiếu dấu mũ / móc nguyên âm hoặc nét gạch chữ đ (VD: "da" vs "đã", "nua" vs "nữa")
+    if (sDec.asciiOnly === eDec.asciiOnly) {
+      return {
+        isExact: false,
+        errorType: "sai_van",
+        detail: `Sai dấu phụ chữ cái / dấu thanh: viết "${sParts.core}" thay vì chuẩn "${eParts.core}".`,
+        penalty: 0.5,
+      };
+    }
+
+    // 6. Cùng phụ âm đầu nhưng sai vần / âm cuối (VD: "biếc" vs "biết", "toáng" vs "toán")
+    if (sDec.initial && sDec.initial === eDec.initial) {
+      return {
+        isExact: false,
+        errorType: "sai_van",
+        detail: `Sai vần: viết vần "${sDec.rimeWithTone}" ("${sParts.core}") thay vì vần "${eDec.rimeWithTone}" ("${eParts.core}").`,
+        penalty: 0.5,
+      };
+    }
+
+    return {
+      isExact: false,
+      errorType: "sai_chinh_ta",
+      detail: `Sai chính tả: viết "${sParts.core}" thay vì chữ chuẩn "${eParts.core}".`,
+      penalty: 0.5,
+    };
+  }
+
+  // 7. Chữ viết đúng nhưng thiếu / sai dấu câu cuối từ (VD: thiếu dấu chấm ".")
+  const cleanSTrail = sParts.trail.replace(/["'“”‘’()]/g, "");
+  const cleanETrail = eParts.trail.replace(/["'“”‘’()]/g, "");
+  if (cleanETrail && cleanSTrail !== cleanETrail) {
+    return {
+      isExact: false,
+      errorType: "sai_dau_cau",
+      detail: cleanSTrail
+        ? `Sai dấu câu sau chữ "${eParts.core}": viết "${cleanSTrail}" thay vì "${cleanETrail}".`
+        : `Thiếu dấu câu "${cleanETrail}" ngay sau chữ "${eParts.core}".`,
+      penalty: 0.25,
+    };
+  }
+
+  return {
+    isExact: true,
+    errorType: null,
+    detail: `Viết đúng chuẩn từng chữ cái và dấu thanh ("${eNorm}").`,
+    penalty: 0,
+  };
+};
+
+// Gióng hàng từ quy hoạch động (Needleman-Wunsch) để học sinh thiếu/dư 1 chữ không làm lệch toàn bộ câu sau
+const alignWordSequences = (
+  expectedWords: string[],
+  studentWords: string[]
+): { expected: string; student: string; sIdx: number; eIdx: number }[] => {
+  const m = expectedWords.length;
+  const n = studentWords.length;
+  const dp: number[][] = Array.from({ length: m + 1 }, () =>
+    Array(n + 1).fill(0)
+  );
+
+  const wordSimCost = (eW: string, sW: string): number => {
+    const eCore = splitTokenPunctuation(eW).core.toLowerCase();
+    const sCore = splitTokenPunctuation(sW).core.toLowerCase();
+    if (eCore === sCore) return 0;
+    const eAscii = decomposeVietnameseSyllable(eCore).asciiOnly;
+    const sAscii = decomposeVietnameseSyllable(sCore).asciiOnly;
+    if (eAscii === sAscii) return 0.35;
+    if (
+      eCore.length >= 2 &&
+      sCore.length >= 2 &&
+      (eAscii.slice(-2) === sAscii.slice(-2) || eAscii.slice(0, 2) === sAscii.slice(0, 2))
+    ) {
+      return 0.65;
+    }
+    return 1.1;
+  };
+
+  for (let i = 0; i <= m; i++) dp[i][0] = i * 1.0;
+  for (let j = 0; j <= n; j++) dp[0][j] = j * 1.0;
+
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      const subCost = dp[i - 1][j - 1] + wordSimCost(expectedWords[i - 1], studentWords[j - 1]);
+      const delCost = dp[i - 1][j] + 1.0; // học sinh bỏ sót từ
+      const insCost = dp[i][j - 1] + 1.0; // học sinh viết thừa từ
+      dp[i][j] = Math.min(subCost, delCost, insCost);
+    }
+  }
+
+  const aligned: { expected: string; student: string; sIdx: number; eIdx: number }[] = [];
+  let i = m;
+  let j = n;
+  while (i > 0 || j > 0) {
+    if (
+      i > 0 &&
+      j > 0 &&
+      Math.abs(
+        dp[i][j] - (dp[i - 1][j - 1] + wordSimCost(expectedWords[i - 1], studentWords[j - 1]))
+      ) < 1e-6
+    ) {
+      aligned.push({
+        expected: expectedWords[i - 1],
+        student: studentWords[j - 1],
+        eIdx: i - 1,
+        sIdx: j - 1,
+      });
+      i--;
+      j--;
+    } else if (i > 0 && (j === 0 || Math.abs(dp[i][j] - (dp[i - 1][j] + 1.0)) < 1e-6)) {
+      aligned.push({
+        expected: expectedWords[i - 1],
+        student: "",
+        eIdx: i - 1,
+        sIdx: Math.max(0, j - 1),
+      });
+      i--;
+    } else {
+      aligned.push({
+        expected: "",
+        student: studentWords[j - 1],
+        eIdx: Math.max(0, i - 1),
+        sIdx: j - 1,
+      });
+      j--;
+    }
+  }
+
+  return aligned.reverse();
+};
 
 const getLopNumber = (clsStr?: string | number, fallback = 1): number => {
   if (typeof clsStr === "number") return clsStr;
   if (!clsStr) return fallback;
   const num = parseInt(String(clsStr).replace(/\D/g, ""), 10);
   return !isNaN(num) && num > 0 ? num : fallback;
+};
+
+// File audio chính tả dựng sẵn (có ngắt nghỉ từng cụm từ chuẩn tiểu học) dùng làm dự phòng khi file /uploads chưa tải được
+const LOCAL_DICTATION_AUDIO_BY_ID: Record<number, any> = {
+  1: require("../../../../../text-to-speech/doclop1.wav"),
+  2: require("../../../../../text-to-speech/doclop1_doannho.wav"),
+  3: require("../../../../../text-to-speech/doclop3_haidoanlon.wav"),
+  4: require("../../../../../text-to-speech/doclop1_tho.wav"),
 };
 
 export default function DynamicSpellingStudentsScreen({
@@ -115,10 +507,14 @@ export default function DynamicSpellingStudentsScreen({
   const huongDan = cleanDbString(currentLesson?.huong_dan) || "";
   const targetPrompt = cleanDbString(currentLesson?.de_bai_goc) || "";
   const fileAudioMau = cleanDbString(currentLesson?.file_audio_mau);
-  const audioSource = useMemo(
+  const remoteAudioSource = useMemo(
     () => resolveAdminAudioSource(fileAudioMau),
     [fileAudioMau]
   );
+  const localFallbackAudio = baiChinhTaId
+    ? LOCAL_DICTATION_AUDIO_BY_ID[baiChinhTaId] || null
+    : null;
+  const audioSource = remoteAudioSource || localFallbackAudio;
 
   useEffect(() => {
     const incomingName = route?.params?.ho_ten || route?.params?.name || params?.ho_ten;
@@ -138,29 +534,286 @@ export default function DynamicSpellingStudentsScreen({
   // KHUNG 1: AUDIO VÀ BỘ ĐẾM GIÂY THỰC TẾ (EXPO-AUDIO)
   // ==========================================
   const playerRef = useRef<any>(null);
+  const playerSubRef = useRef<any>(null);
+  const metadataProbeRef = useRef<any>(null);
+  const ttsPauseTimeoutRef = useRef<any>(null);
+  const ttsCancelledRef = useRef<boolean>(false);
+  const wasPlayingRef = useRef<boolean>(false);
+
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [currentSeconds, setCurrentSeconds] = useState<number>(0);
   const [totalSeconds, setTotalSeconds] = useState<number>(0);
   const timerIntervalRef = useRef<any>(null);
 
-  const stopAndCleanupAudio = useCallback(() => {
-    try {
-      Speech.stop();
-    } catch (_) {}
-    if (playerRef.current) {
-      try {
-        playerRef.current.pause();
-      } catch (_) {}
-      playerRef.current = null;
-    }
+  const clearTimersOnly = useCallback(() => {
     if (timerIntervalRef.current) {
       clearInterval(timerIntervalRef.current);
       timerIntervalRef.current = null;
     }
+    if (metadataProbeRef.current) {
+      clearInterval(metadataProbeRef.current);
+      metadataProbeRef.current = null;
+    }
+    if (ttsPauseTimeoutRef.current) {
+      clearTimeout(ttsPauseTimeoutRef.current);
+      ttsPauseTimeoutRef.current = null;
+    }
+  }, []);
+
+  const stopAndCleanupAudio = useCallback(() => {
+    ttsCancelledRef.current = true;
+    wasPlayingRef.current = false;
+    clearTimersOnly();
+    try {
+      Speech.stop();
+    } catch (_) {}
+    if (playerSubRef.current) {
+      try {
+        playerSubRef.current.remove();
+      } catch (_) {}
+      playerSubRef.current = null;
+    }
+    if (playerRef.current) {
+      try {
+        playerRef.current.pause();
+      } catch (_) {}
+      try {
+        playerRef.current.remove();
+      } catch (_) {}
+      playerRef.current = null;
+    }
     setIsPlaying(false);
     setCurrentSeconds(0);
     setTotalSeconds(0);
+  }, [clearTimersOnly]);
+
+  // Dừng hẳn khi phát hết bài (BẮT BUỘC pause() trước khi seekTo(0) để tuyệt đối không tự phát lặp lại)
+  const finishAudioAtEnd = useCallback((p?: any) => {
+    if (timerIntervalRef.current) {
+      clearInterval(timerIntervalRef.current);
+      timerIntervalRef.current = null;
+    }
+    wasPlayingRef.current = false;
+    const targetPlayer = p || playerRef.current;
+    if (targetPlayer) {
+      try {
+        targetPlayer.pause();
+      } catch (_) {}
+      try {
+        targetPlayer.seekTo(0);
+      } catch (_) {}
+    }
+    setIsPlaying(false);
+    setCurrentSeconds(0);
   }, []);
+
+  // Đọc chính tả dự phòng có ngắt nghỉ từng cụm từ (chỉ dùng khi bài mới trên Admin chưa có bất kỳ file audio nào)
+  const speakTargetPromptWithPauses = useCallback(() => {
+    if (!targetPrompt) {
+      setIsPlaying(false);
+      Alert.alert("Thông báo", "Chưa có nội dung bài nghe chính tả.");
+      return;
+    }
+
+    const phrases = targetPrompt
+      .split(/(?<=[.,!?;:\n])\s+|\n+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    if (phrases.length === 0) return;
+
+    ttsCancelledRef.current = false;
+    wasPlayingRef.current = true;
+    setIsPlaying(true);
+    setCurrentSeconds(0);
+
+    // Ước lượng tổng thời gian đọc + nghỉ 2.5s mỗi câu để hiển thị ngay đồng hồ thay vì --:--
+    const estimatedTotal = Math.max(
+      6,
+      phrases.reduce((sum, ph) => sum + Math.max(2, Math.ceil(ph.split(/\s+/).length * 0.65)) + 3, 0)
+    );
+    setTotalSeconds(estimatedTotal);
+
+    if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
+    timerIntervalRef.current = setInterval(() => {
+      setCurrentSeconds((prev) => (prev < estimatedTotal ? prev + 1 : prev));
+    }, 1000);
+
+    const speakNextPhrase = (idx: number) => {
+      if (ttsCancelledRef.current || idx >= phrases.length) {
+        if (timerIntervalRef.current) {
+          clearInterval(timerIntervalRef.current);
+          timerIntervalRef.current = null;
+        }
+        wasPlayingRef.current = false;
+        setIsPlaying(false);
+        setCurrentSeconds(0);
+        return;
+      }
+
+      Speech.speak(phrases[idx], {
+        language: "vi-VN",
+        rate: 0.72,
+        onDone: () => {
+          if (ttsCancelledRef.current) return;
+          if (idx + 1 >= phrases.length) {
+            speakNextPhrase(idx + 1);
+          } else {
+            // Nghỉ 2.5 giây sau mỗi câu/cụm để học sinh kịp viết vào vở
+            ttsPauseTimeoutRef.current = setTimeout(() => {
+              speakNextPhrase(idx + 1);
+            }, 2500);
+          }
+        },
+        onStopped: () => {
+          if (ttsCancelledRef.current) {
+            setIsPlaying(false);
+          }
+        },
+        onError: () => {
+          wasPlayingRef.current = false;
+          setIsPlaying(false);
+        },
+      });
+    };
+
+    speakNextPhrase(0);
+  }, [targetPrompt]);
+
+  const startPlaybackMonitorTimer = useCallback(() => {
+    if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
+    let startedAtLeastOnce = false;
+    let ticks = 0;
+
+    timerIntervalRef.current = setInterval(() => {
+      ticks += 1;
+      const p = playerRef.current;
+      if (!p) return;
+
+      const dur = Number(p.duration || 0);
+      const cur = Number(p.currentTime || 0);
+      const webEnded = Boolean((p as any)?.media?.ended);
+
+      if (dur > 0) {
+        setTotalSeconds(Math.round(dur));
+      }
+      if (cur >= 0) {
+        setCurrentSeconds(Math.min(dur > 0 ? Math.round(dur) : Math.floor(cur), Math.floor(cur)));
+      }
+      if (p.playing && (dur > 0 || cur > 0.1)) {
+        startedAtLeastOnce = true;
+      }
+
+      // Chỉ kết thúc khi file thực sự phát xong (webEnded hoặc p.playing chuyển về false sau khi đã chạy)
+      if (
+        webEnded ||
+        (startedAtLeastOnce && !p.playing && ticks > 1) ||
+        (dur > 0 && cur >= dur && ticks > 2)
+      ) {
+        finishAudioAtEnd(p);
+      }
+    }, 250);
+  }, [finishAudioAtEnd]);
+
+  // Khởi tạo sẵn AudioPlayer ngay khi vào màn hình / chọn bài để lấy luôn tổng thời lượng (không còn --:--)
+  const preloadAudioPlayer = useCallback(
+    (sourceToLoad: any, allowFallbackToLocal: boolean, autoPlayAfterLoad = false) => {
+      if (!sourceToLoad) return;
+
+      if (playerSubRef.current) {
+        try {
+          playerSubRef.current.remove();
+        } catch (_) {}
+        playerSubRef.current = null;
+      }
+      if (playerRef.current) {
+        try {
+          playerRef.current.pause();
+        } catch (_) {}
+        try {
+          playerRef.current.remove();
+        } catch (_) {}
+        playerRef.current = null;
+      }
+      if (metadataProbeRef.current) {
+        clearInterval(metadataProbeRef.current);
+        metadataProbeRef.current = null;
+      }
+
+      try {
+        const p = createAudioPlayer(sourceToLoad);
+        p.loop = false;
+        playerRef.current = p;
+
+        playerSubRef.current = p.addListener("playbackStatusUpdate", (status: any) => {
+          const state = String(status?.playbackState || "").toLowerCase();
+          if (status?.error || state.includes("error") || state.includes("fail")) {
+            const shouldAutoPlay = wasPlayingRef.current || autoPlayAfterLoad;
+            console.warn("Không tải được nguồn audio chính tả, chuyển sang nguồn dự phòng:", sourceToLoad);
+            if (allowFallbackToLocal && localFallbackAudio) {
+              preloadAudioPlayer(localFallbackAudio, false, shouldAutoPlay);
+            } else {
+              stopAndCleanupAudio();
+              if (shouldAutoPlay) {
+                speakTargetPromptWithPauses();
+              }
+            }
+            return;
+          }
+
+          const sDur = Number(status?.duration || p.duration || 0);
+          if (sDur > 0) {
+            setTotalSeconds(Math.round(sDur));
+          }
+
+          if (status?.didJustFinish) {
+            finishAudioAtEnd(p);
+          }
+        });
+
+        // Quét nhanh metadata trong vài giây đầu khi mới vào màn hình để hiện tổng giây ngay lập tức
+        let probeTicks = 0;
+        metadataProbeRef.current = setInterval(() => {
+          probeTicks += 1;
+          const curP = playerRef.current;
+          if (!curP || curP !== p) {
+            clearInterval(metadataProbeRef.current);
+            metadataProbeRef.current = null;
+            return;
+          }
+          const d = Number(curP.duration || 0);
+          if (d > 0) {
+            setTotalSeconds(Math.round(d));
+            clearInterval(metadataProbeRef.current);
+            metadataProbeRef.current = null;
+          } else if (probeTicks >= 25) {
+            clearInterval(metadataProbeRef.current);
+            metadataProbeRef.current = null;
+          }
+        }, 200);
+
+        if (autoPlayAfterLoad) {
+          ensurePrimaryAudioMode();
+          wasPlayingRef.current = true;
+          p.play();
+          setIsPlaying(true);
+          startPlaybackMonitorTimer();
+        }
+      } catch (err) {
+        console.warn("Lỗi khởi tạo preload audio chính tả:", err);
+        if (allowFallbackToLocal && localFallbackAudio) {
+          preloadAudioPlayer(localFallbackAudio, false, autoPlayAfterLoad);
+        }
+      }
+    },
+    [
+      finishAudioAtEnd,
+      localFallbackAudio,
+      speakTargetPromptWithPauses,
+      startPlaybackMonitorTimer,
+      stopAndCleanupAudio,
+    ]
+  );
 
   const loadLessonsFromDb = useCallback(async () => {
     setIsLoadingLesson(true);
@@ -198,46 +851,160 @@ export default function DynamicSpellingStudentsScreen({
     }, [loadLessonsFromDb, stopAndCleanupAudio])
   );
 
-  // KHUNG 2: BÀI LÀM
+  // KHUNG 2: BÀI LÀM & NHẬN DẠNG OCR THẬT
   const [hasCapturedImage, setHasCapturedImage] = useState<boolean>(false);
   const [capturedImageUri, setCapturedImageUri] = useState<string | null>(null);
+  const [capturedImageBase64, setCapturedImageBase64] = useState<string | null>(null);
+  const [capturedImageMime, setCapturedImageMime] = useState<string>("image/jpeg");
+  const [capturedImageAspect, setCapturedImageAspect] = useState<number>(1.75);
+  const [ocrWordsCache, setOcrWordsCache] = useState<OcrWordFromAi[]>([]);
+  const [isManualTextEdited, setIsManualTextEdited] = useState<boolean>(false);
+  const [isOcrLoading, setIsOcrLoading] = useState<boolean>(false);
+
   const [submissionText, setSubmissionText] = useState<string>("");
   const [isGraded, setIsGraded] = useState<boolean>(false);
   const [gradingResult, setGradingResult] = useState<ScoringResult | null>(null);
   const [capturedTime, setCapturedTime] = useState<string>("");
 
+  // CHẾ ĐỘ DÒ TỪNG CHỮ THẬT CHẬM VÀ KỸ CÀNG
+  const [slowCarefulMode, setSlowCarefulMode] = useState<boolean>(true);
+  const [slowSpeedPreset, setSlowSpeedPreset] = useState<"slow" | "very_slow_voice">("slow");
+  const [isInspectingWords, setIsInspectingWords] = useState<boolean>(false);
+  const [isInspectPaused, setIsInspectPaused] = useState<boolean>(false);
+  const [inspectCurrentIdx, setInspectCurrentIdx] = useState<number>(-1);
+  const [selectedTokenIdx, setSelectedTokenIdx] = useState<number | null>(null);
+  const inspectTimerRef = useRef<any>(null);
+  const inspectorCardYRef = useRef<number>(0);
+
+  const stopWordInspectionTimer = useCallback(() => {
+    if (inspectTimerRef.current) {
+      clearTimeout(inspectTimerRef.current);
+      inspectTimerRef.current = null;
+    }
+  }, []);
+
+  // Tự động đẩy khung nhập liệu lên trên bàn phím (Android & iOS)
+  const scrollViewRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const khung2YRef = useRef<number>(0);
+  const capturedContainerYRef = useRef<number>(0);
+  const ocrBoxYRef = useRef<number>(0);
+  const isOcrFocusedRef = useRef<boolean>(false);
+  const [keyboardHeight, setKeyboardHeight] = useState<number>(0);
+
+  const scrollToOcrInput = useCallback((delayMs = 120) => {
+    setTimeout(() => {
+      const targetY =
+        khung2YRef.current +
+        capturedContainerYRef.current +
+        ocrBoxYRef.current -
+        30;
+      if (targetY > 0) {
+        scrollViewRef.current?.scrollTo({
+          y: Math.max(0, targetY),
+          animated: true,
+        });
+      } else {
+        scrollViewRef.current?.scrollToEnd({ animated: true });
+      }
+    }, delayMs);
+  }, []);
+
+  useEffect(() => {
+    const showEvent =
+      Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow";
+    const hideEvent =
+      Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide";
+
+    const showSub = Keyboard.addListener(showEvent, (e) => {
+      const h = e?.endCoordinates?.height || 280;
+      setKeyboardHeight(h);
+      if (isOcrFocusedRef.current) {
+        scrollToOcrInput(80);
+      }
+    });
+    const hideSub = Keyboard.addListener(hideEvent, () => {
+      setKeyboardHeight(0);
+    });
+
+    return () => {
+      showSub.remove();
+      hideSub.remove();
+    };
+  }, [scrollToOcrInput]);
+
   // Khi học sinh chuyển sang bài chính tả khác hoặc đổi lớp -> reset trạng thái nghe & bài chấm cũ
   const handleSelectLesson = (lessonId: number) => {
     if (lessonId === selectedLessonId) return;
     stopAndCleanupAudio();
+    stopWordInspectionTimer();
+    setIsInspectingWords(false);
+    setInspectCurrentIdx(-1);
+    setSelectedTokenIdx(null);
     setSelectedLessonId(lessonId);
     setIsGraded(false);
     setGradingResult(null);
     setSubmissionText("");
+    setOcrWordsCache([]);
+    setIsManualTextEdited(false);
   };
 
   useEffect(() => {
     stopAndCleanupAudio();
+    stopWordInspectionTimer();
+    setIsInspectingWords(false);
+    setInspectCurrentIdx(-1);
+    setSelectedTokenIdx(null);
     setIsGraded(false);
     setGradingResult(null);
     setSubmissionText("");
-  }, [currentLopId, stopAndCleanupAudio]);
+    setOcrWordsCache([]);
+    setIsManualTextEdited(false);
+  }, [currentLopId, stopAndCleanupAudio, stopWordInspectionTimer]);
+
+  useEffect(() => {
+    return () => {
+      stopWordInspectionTimer();
+    };
+  }, [stopWordInspectionTimer]);
+
+  // Tự động nạp metadata tổng thời lượng ngay khi vừa mở màn hình hoặc đổi bài chính tả
+  useEffect(() => {
+    stopAndCleanupAudio();
+    const initialSource = remoteAudioSource || localFallbackAudio;
+    if (initialSource) {
+      const canFallback = Boolean(remoteAudioSource && localFallbackAudio);
+      preloadAudioPlayer(initialSource, canFallback, false);
+    } else if (targetPrompt) {
+      const phrases = targetPrompt
+        .split(/(?<=[.,!?;:\n])\s+|\n+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const estimatedTotal = Math.max(
+        6,
+        phrases.reduce((sum, ph) => sum + Math.max(2, Math.ceil(ph.split(/\s+/).length * 0.65)) + 3, 0)
+      );
+      setTotalSeconds(estimatedTotal);
+    }
+    return () => {
+      stopAndCleanupAudio();
+    };
+  }, [baiChinhTaId, remoteAudioSource?.uri, localFallbackAudio, targetPrompt]);
 
   const handleTogglePlayAudio = () => {
+    ensurePrimaryAudioMode();
+
     if (!audioSource) {
       if (targetPrompt) {
         if (isPlaying) {
-          Speech.stop();
+          ttsCancelledRef.current = true;
+          wasPlayingRef.current = false;
+          clearTimersOnly();
+          try {
+            Speech.stop();
+          } catch (_) {}
           setIsPlaying(false);
         } else {
-          setIsPlaying(true);
-          Speech.speak(targetPrompt, {
-            language: "vi-VN",
-            rate: 0.78,
-            onDone: () => setIsPlaying(false),
-            onStopped: () => setIsPlaying(false),
-            onError: () => setIsPlaying(false),
-          });
+          speakTargetPromptWithPauses();
         }
         return;
       }
@@ -247,71 +1014,55 @@ export default function DynamicSpellingStudentsScreen({
 
     try {
       if (isPlaying) {
+        ttsCancelledRef.current = true;
+        wasPlayingRef.current = false;
+        if (timerIntervalRef.current) {
+          clearInterval(timerIntervalRef.current);
+          timerIntervalRef.current = null;
+        }
+        if (ttsPauseTimeoutRef.current) {
+          clearTimeout(ttsPauseTimeoutRef.current);
+          ttsPauseTimeoutRef.current = null;
+        }
+        try {
+          Speech.stop();
+        } catch (_) {}
         if (playerRef.current) {
           try {
             playerRef.current.pause();
           } catch (_) {}
         }
         setIsPlaying(false);
-        if (timerIntervalRef.current) {
-          clearInterval(timerIntervalRef.current);
-          timerIntervalRef.current = null;
-        }
       } else {
         if (!playerRef.current) {
-          playerRef.current = createAudioPlayer(audioSource);
-        } else if (
-          totalSeconds > 0 &&
-          currentSeconds >= totalSeconds - 1
-        ) {
-          try {
-            playerRef.current.seekTo(0);
-          } catch (_) {}
+          const initialSource = remoteAudioSource || localFallbackAudio;
+          const canFallback = Boolean(remoteAudioSource && localFallbackAudio);
+          preloadAudioPlayer(initialSource, canFallback, true);
+          return;
         }
 
-        playerRef.current.play();
+        const p = playerRef.current;
+        p.loop = false;
+        const dur = Number(p.duration || totalSeconds || 0);
+        const cur = Number(p.currentTime || 0);
+        const webEnded = Boolean((p as any)?.media?.ended);
+
+        if (webEnded || (dur > 0 && cur >= dur - 0.1)) {
+          try {
+            p.seekTo(0);
+          } catch (_) {}
+          setCurrentSeconds(0);
+        }
+
+        wasPlayingRef.current = true;
+        p.play();
         setIsPlaying(true);
-
-        if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
-        let startedAtLeastOnce = false;
-        let ticks = 0;
-
-        timerIntervalRef.current = setInterval(() => {
-          ticks += 1;
-          const p = playerRef.current;
-          if (!p) return;
-
-          const dur = Number(p.duration || 0);
-          const cur = Number(p.currentTime || 0);
-          if (dur > 0) {
-            setTotalSeconds(Math.ceil(dur));
-          }
-          if (cur >= 0) {
-            setCurrentSeconds(Math.floor(cur));
-          }
-          if (p.playing) {
-            startedAtLeastOnce = true;
-          }
-
-          // Kết thúc khi audio đã phát xong thực sự
-          if (
-            (startedAtLeastOnce && !p.playing && ticks > 2) ||
-            (dur > 0 && cur >= dur - 0.15 && ticks > 2)
-          ) {
-            clearInterval(timerIntervalRef.current);
-            timerIntervalRef.current = null;
-            setIsPlaying(false);
-            setCurrentSeconds(0);
-            try {
-              p.seekTo(0);
-            } catch (_) {}
-          }
-        }, 500);
+        startPlaybackMonitorTimer();
       }
     } catch (error) {
       console.error("Audio playback error:", error);
-      setIsPlaying(false);
-      Alert.alert("Thông báo", "Không thể phát bài nghe này.");
+      stopAndCleanupAudio();
+      speakTargetPromptWithPauses();
     }
   };
 
@@ -320,6 +1071,62 @@ export default function DynamicSpellingStudentsScreen({
     const m = Math.floor(safe / 60);
     const s = safe % 60;
     return `${m < 10 ? "0" + m : m}:${s < 10 ? "0" + s : s}`;
+  };
+
+  const extractBase64FromUriFallback = async (uri: string): Promise<string | null> => {
+    try {
+      const resp = await fetch(uri);
+      const blob = await resp.blob();
+      return await new Promise<string | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const resStr = typeof reader.result === "string" ? reader.result : "";
+          const b64 = resStr.includes(",") ? resStr.split(",")[1] : resStr;
+          resolve(b64 || null);
+        };
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(blob);
+      });
+    } catch {
+      return null;
+    }
+  };
+
+  const applyNewCapturedAsset = async (
+    asset: ImagePicker.ImagePickerAsset,
+    labelStr: string
+  ) => {
+    stopWordInspectionTimer();
+    setIsInspectingWords(false);
+    setInspectCurrentIdx(-1);
+    setSelectedTokenIdx(null);
+
+    const photoUri = asset.uri;
+    setCapturedImageUri(photoUri);
+    setHasCapturedImage(true);
+    if (asset.width && asset.height && asset.height > 0) {
+      const ratio = Math.max(0.6, Math.min(3.5, asset.width / asset.height));
+      setCapturedImageAspect(ratio);
+    } else {
+      setCapturedImageAspect(1.75);
+    }
+
+    const mime = asset.mimeType || "image/jpeg";
+    setCapturedImageMime(mime);
+
+    let b64 = asset.base64 || null;
+    if (!b64 && photoUri) {
+      b64 = await extractBase64FromUriFallback(photoUri);
+    }
+    setCapturedImageBase64(b64);
+
+    // Xóa văn bản bài cũ để bắt buộc nhận dạng OCR thật từ ảnh mới chụp
+    setSubmissionText("");
+    setOcrWordsCache([]);
+    setIsManualTextEdited(false);
+    setCapturedTime(labelStr);
+    setIsGraded(false);
+    setGradingResult(null);
   };
 
   const handleCaptureRealCamera = async () => {
@@ -336,26 +1143,25 @@ export default function DynamicSpellingStudentsScreen({
       const result = await ImagePicker.launchCameraAsync({
         mediaTypes: ["images"],
         allowsEditing: true,
-        quality: 0.9,
+        quality: 0.85,
+        base64: true,
       });
 
       if (!result.canceled && result.assets && result.assets.length > 0) {
-        const photoUri = result.assets[0].uri;
-        setCapturedImageUri(photoUri);
-        setHasCapturedImage(true);
         const now = new Date();
         const timeStr = now.toLocaleTimeString("vi-VN", {
           hour: "2-digit",
           minute: "2-digit",
           second: "2-digit",
         });
-        setCapturedTime(`Ảnh chụp từ Camera lúc ${timeStr}`);
-        setIsGraded(false);
-        setGradingResult(null);
+        await applyNewCapturedAsset(
+          result.assets[0],
+          `Ảnh chụp từ Camera lúc ${timeStr}`
+        );
 
         Alert.alert(
           "📸 Chụp bài làm thành công!",
-          "Ảnh bài viết tay của em đã được đưa vào khung! Em hãy nhấn nút 'Chấm điểm bài viết tay' bên dưới để xem kết quả nhé."
+          "Ảnh bài viết tay đã sẵn sàng! Em hãy nhấn nút chấm điểm bên dưới để hệ thống AI nhận dạng và dò từng chữ nhé."
         );
       }
     } catch (error) {
@@ -381,20 +1187,19 @@ export default function DynamicSpellingStudentsScreen({
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ["images"],
         allowsEditing: true,
-        quality: 0.9,
+        quality: 0.85,
+        base64: true,
       });
 
       if (!result.canceled && result.assets && result.assets.length > 0) {
-        const photoUri = result.assets[0].uri;
-        setCapturedImageUri(photoUri);
-        setHasCapturedImage(true);
-        setCapturedTime("Ảnh bài làm chọn từ thiết bị");
-        setIsGraded(false);
-        setGradingResult(null);
+        await applyNewCapturedAsset(
+          result.assets[0],
+          "Ảnh bài làm chọn từ thiết bị"
+        );
 
         Alert.alert(
           "✅ Tải ảnh thành công!",
-          "Đã tải ảnh bài làm vào khung. Em hãy nhấn nút 'Chấm điểm bài viết tay' bên dưới để xem kết quả nhé!"
+          "Đã tải ảnh bài làm vào khung. Em hãy nhấn nút chấm điểm bên dưới để AI nhận dạng và dò từng chữ nhé!"
         );
       }
     } catch (error) {
@@ -403,93 +1208,207 @@ export default function DynamicSpellingStudentsScreen({
   };
 
   // ==========================================
-  // BỘ MÁY CHẤM ĐIỂM
+  // BỘ MÁY CHẤM ĐIỂM & DÒ KỸ TỪNG CHỮ CÁI / DẤU THANH
   // ==========================================
   const evaluateWritingAlgorithm = (
     studentText: string,
-    targetText: string
+    targetText: string,
+    aiWords: OcrWordFromAi[] = []
   ): ScoringResult => {
     let score = 10.0;
     const deductions: string[] = [];
     const errors: WordError[] = [];
+    const tokens: InspectedWordToken[] = [];
 
     const targetLines = targetText
       .trim()
-      .split("\n")
+      .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
     const studentLines = studentText
       .trim()
-      .split("\n")
+      .split(/\r?\n/)
       .map((l) => l.trim())
       .filter(Boolean);
 
-    let spellingDeduction = 0.0;
+    // Nếu học sinh viết gộp dòng hoặc khác số dòng quá nhiều thì gióng hàng toàn văn bản, ngược lại gióng theo từng dòng
+    const lineCountMatches =
+      targetLines.length > 0 &&
+      Math.abs(targetLines.length - studentLines.length) <= 1;
 
-    for (
-      let li = 0;
-      li < Math.max(targetLines.length, studentLines.length);
-      li++
-    ) {
-      const tLine = targetLines[li] || "";
-      const sLine = studentLines[li] || "";
-
-      const tWords = tLine.split(/\s+/).filter(Boolean);
-      const sWords = sLine.split(/\s+/).filter(Boolean);
-
-      const lenDiff = Math.abs(tWords.length - sWords.length);
-      if (lenDiff > 0 && li < targetLines.length) {
-        const sub = Math.min(lenDiff * 0.5, 2.0);
-        spellingDeduction += sub;
-        deductions.push(
-          `❌ Lệch ${lenDiff} từ ở dòng ${li + 1} so với đề bài (trừ ${sub.toFixed(1)} điểm)`
-        );
+    const linePairs: { tWords: string[]; sWords: string[]; lineIdx: number }[] = [];
+    if (lineCountMatches) {
+      const maxL = Math.max(targetLines.length, studentLines.length);
+      for (let li = 0; li < maxL; li++) {
+        linePairs.push({
+          lineIdx: li,
+          tWords: (targetLines[li] || "").split(/\s+/).filter(Boolean),
+          sWords: (studentLines[li] || "").split(/\s+/).filter(Boolean),
+        });
       }
-
-      for (let wi = 0; wi < sWords.length; wi++) {
-        const sWord = sWords[wi];
-        const tWord = wi < tWords.length ? tWords[wi] : "";
-
-        const cleanS = sWord.replace(/[.,!?;:"'“”()]/g, "").toLowerCase();
-        const cleanT = tWord.replace(/[.,!?;:"'“”()]/g, "").toLowerCase();
-
-        if (tWord && cleanS !== cleanT) {
-          spellingDeduction += 0.5;
-          deductions.push(
-            `❌ Lỗi chính tả: Viết "${sWord}" thay vì chuẩn "${tWord}" (trừ 0.5 điểm)`
-          );
-
-          const lineY =
-            targetLines.length <= 1
-              ? 0.42
-              : 0.25 + (li / Math.max(targetLines.length - 1, 1)) * 0.45;
-          const wordX = 0.1 + (wi / Math.max(sWords.length, 5)) * 0.72;
-
-          errors.push({
-            lineIndex: li,
-            wordIndex: wi,
-            wrongWord: sWord,
-            correctWord: tWord,
-            boxTopRatio: lineY,
-            boxLeftRatio: wordX,
-            boxWidthRatio: 0.16,
-          });
-        }
-      }
+    } else {
+      linePairs.push({
+        lineIdx: 0,
+        tWords: targetText.trim().split(/\s+/).filter(Boolean),
+        sWords: studentText.trim().split(/\s+/).filter(Boolean),
+      });
     }
 
-    spellingDeduction = Math.min(spellingDeduction, 5.0);
-    score -= spellingDeduction;
-    score = Math.max(0.0, Math.min(10.0, score));
+    // Lập chỉ mục tọa độ bbox từ Gemini Vision OCR cho từng từ học sinh viết
+    let flatAiCursor = 0;
+    const findAiWordMeta = (lineIdx: number, sWordIdx: number, sWord: string) => {
+      if (!aiWords || aiWords.length === 0) return null;
+      const cleanTarget = splitTokenPunctuation(sWord).core.toLowerCase();
+      // Ưu tiên khớp cùng line_index & word_index gần nhất
+      const byLineAndWord = aiWords.find(
+        (w, idx) =>
+          idx >= Math.max(0, flatAiCursor - 2) &&
+          Number(w.line_index) === lineIdx &&
+          Math.abs(Number(w.word_index ?? sWordIdx) - sWordIdx) <= 1 &&
+          splitTokenPunctuation(w.student_word || "").core.toLowerCase() === cleanTarget
+      );
+      if (byLineAndWord) return byLineAndWord;
+
+      for (let k = flatAiCursor; k < Math.min(aiWords.length, flatAiCursor + 4); k++) {
+        const cand = aiWords[k];
+        if (
+          splitTokenPunctuation(cand?.student_word || "").core.toLowerCase() ===
+          cleanTarget
+        ) {
+          flatAiCursor = k + 1;
+          return cand;
+        }
+      }
+      if (flatAiCursor < aiWords.length) {
+        const fallbackCand = aiWords[flatAiCursor];
+        flatAiCursor += 1;
+        return fallbackCand;
+      }
+      return null;
+    };
+
+    let spellingDeduction = 0.0;
+    const totalLinesForFallback = Math.max(linePairs.length, 1);
+
+    for (const lp of linePairs) {
+      const aligned = alignWordSequences(lp.tWords, lp.sWords);
+
+      aligned.forEach((pair, localIdx) => {
+        const sWord = pair.student;
+        const tWord = pair.expected;
+        const analysis = analyzeVietnameseWordDifference(sWord, tWord);
+        const aiMeta = sWord ? findAiWordMeta(lp.lineIdx, pair.sIdx, sWord) : null;
+
+        // Tính tọa độ khoanh lỗi từ bbox thật của Gemini Vision (0..1000), nếu không có mới ước lượng theo dòng/cột
+        let topRatio =
+          totalLinesForFallback <= 1
+            ? 0.34
+            : 0.18 + (lp.lineIdx / Math.max(totalLinesForFallback - 1, 1)) * 0.44;
+        let leftRatio =
+          0.08 + (pair.sIdx / Math.max(lp.sWords.length, 5)) * 0.76;
+        let widthRatio = 0.15;
+        let heightRatio = 0.22;
+
+        const b = aiMeta?.bbox;
+        if (
+          b &&
+          typeof b.ymin === "number" &&
+          typeof b.xmin === "number" &&
+          typeof b.ymax === "number" &&
+          typeof b.xmax === "number" &&
+          b.xmax > b.xmin &&
+          b.ymax > b.ymin
+        ) {
+          const padX = 0.014;
+          const padY = 0.022;
+          leftRatio = Math.max(0.01, b.xmin / 1000 - padX);
+          topRatio = Math.max(0.01, b.ymin / 1000 - padY);
+          widthRatio = Math.min(
+            0.98 - leftRatio,
+            Math.max(0.07, (b.xmax - b.xmin) / 1000 + padX * 2)
+          );
+          heightRatio = Math.min(
+            0.98 - topRatio,
+            Math.max(0.14, (b.ymax - b.ymin) / 1000 + padY * 2)
+          );
+        }
+
+        // Nếu bộ phân tích xác định chữ giống nhau nhưng AI OCR phát hiện lỗi đặt sai nét/dấu trên giấy viết tay
+        let isCorrect = analysis.isExact;
+        let errorType = analysis.errorType;
+        let detail = analysis.detail;
+        let penalty = analysis.penalty;
+
+        if (
+          isCorrect &&
+          aiMeta &&
+          aiMeta.is_correct === false &&
+          aiMeta.error_type &&
+          aiMeta.error_type !== "null"
+        ) {
+          isCorrect = false;
+          errorType = aiMeta.error_type;
+          detail =
+            cleanDbString(aiMeta.detail) ||
+            `Phát hiện nét chữ chưa chuẩn ở từ "${sWord}" (chuẩn: "${tWord}").`;
+          penalty = 0.5;
+        } else if (!isCorrect && aiMeta && cleanDbString(aiMeta.detail)) {
+          // Bổ sung nhận xét nét viết tay từ AI nếu có
+          detail = analysis.detail;
+        }
+
+        const tokenObj: InspectedWordToken = {
+          index: tokens.length,
+          lineIndex: lp.lineIdx,
+          wordIndexInLine: localIdx,
+          studentWord: sWord || "(thiếu chữ)",
+          expectedWord: tWord || "(dư chữ)",
+          isCorrect,
+          errorType,
+          detail,
+          charCells: buildCharDiffCells(
+            splitTokenPunctuation(sWord).core || sWord,
+            splitTokenPunctuation(tWord).core || tWord
+          ),
+          boxTopRatio: topRatio,
+          boxLeftRatio: leftRatio,
+          boxWidthRatio: widthRatio,
+          boxHeightRatio: heightRatio,
+        };
+        tokens.push(tokenObj);
+
+        if (!isCorrect) {
+          spellingDeduction += penalty;
+          deductions.push(
+            `❌ Dòng ${lp.lineIdx + 1}: ${detail} (trừ ${penalty.toFixed(2).replace(/\.00$/, ".0").replace(/0$/, "")} điểm)`
+          );
+          errors.push({
+            lineIndex: lp.lineIdx,
+            wordIndex: pair.sIdx,
+            wrongWord: sWord || "(bỏ sót)",
+            correctWord: tWord || "(viết dư)",
+            errorType: errorType || "sai_chinh_ta",
+            detail,
+            boxTopRatio: topRatio,
+            boxLeftRatio: leftRatio,
+            boxWidthRatio: widthRatio,
+            boxHeightRatio: heightRatio,
+          });
+        }
+      });
+    }
+
+    spellingDeduction = Math.min(spellingDeduction, 8.0);
+    score = Math.max(0.0, Math.min(10.0, 10.0 - spellingDeduction));
     score = Math.round(score * 10) / 10;
 
     let rankCode = "A+";
     let rankName = "Xuất sắc tuyệt đối";
     let badgeColor = "#16a34a";
     let rankDesc =
-      "Chữ viết hoàn hảo, đúng tuyệt đối từ ngữ và dấu câu. Bài viết sạch đẹp như in mẫu.";
+      "Chữ viết hoàn hảo, đúng tuyệt đối từng chữ cái, dấu thanh và dấu câu.";
 
-    if (score >= 9.5) {
+    if (!errors.length && score >= 9.9) {
       rankCode = "A+";
       rankName = "Xuất sắc tuyệt đối";
       badgeColor = "#16a34a";
@@ -497,36 +1416,27 @@ export default function DynamicSpellingStudentsScreen({
       rankCode = "A";
       rankName = "Xuất sắc";
       badgeColor = "#16a34a";
-      rankDesc =
-        "Đúng mẫu chữ, nét viết trơn tru. Có thể có một lỗi rất nhỏ nhưng tổng thể xuất sắc.";
-    } else if (score >= 8.5) {
-      rankCode = "A-";
-      rankName = "Giỏi / Trên khá";
-      badgeColor = "#2563eb";
-      rankDesc =
-        "Chữ viết đẹp nhưng mắc từ 1 - 2 lỗi chính tả hoặc dấu thanh nhẹ.";
+      rankDesc = `Bài viết rất tốt nhưng vẫn còn ${errors.length} lỗi nhỏ về chữ cái/dấu câu cần lưu ý sửa lại cho trọn vẹn.`;
     } else if (score >= 8.0) {
       rankCode = "B+";
-      rankName = "Khá tốt";
+      rankName = "Khá giỏi";
       badgeColor = "#2563eb";
-      rankDesc = "Chữ viết rõ ràng, mắc lỗi nhỏ ở một vài từ ngữ.";
+      rankDesc = `Con viết khá rõ chữ nhưng mắc ${errors.length} lỗi chính tả/dấu thanh. Con hãy xem kỹ từng chữ được khoanh đỏ bên dưới nhé!`;
     } else if (score >= 7.0) {
       rankCode = "B";
       rankName = "Khá";
       badgeColor = "#ca8a04";
-      rankDesc = "Đúng mẫu cơ bản nhưng còn sai một số từ chính tả.";
+      rankDesc = `Bài viết còn ${errors.length} lỗi chính tả. Con cần rèn thêm cách phân biệt phụ âm đầu và vị trí đặt dấu thanh.`;
     } else if (score >= 5.0) {
       rankCode = "C";
       rankName = "Trung bình";
       badgeColor = "#ea580c";
-      rankDesc =
-        "Viết sai nhiều từ ngữ so với đề bài mẫu, cần rèn luyện thêm.";
+      rankDesc = `Phát hiện ${errors.length} lỗi sai so với đề bài mẫu. Con hãy luyện viết lại các chữ bị khoanh đỏ nhé.`;
     } else {
-      rankCode = "D / F";
-      rankName = "Chưa hoàn thành";
+      rankCode = "D";
+      rankName = "Cần cố gắng thêm";
       badgeColor = "#dc2626";
-      rankDesc =
-        "Chữ viết sai nhiều cấu trúc hoặc bỏ sót nhiều từ trong bài.";
+      rankDesc = `Bài viết còn sai hoặc thiếu nhiều chữ (${errors.length} lỗi). Con hãy nghe lại thật chậm và tập viết lại từng câu nhé!`;
     }
 
     const hasErrors = errors.length > 0 || deductions.length > 0;
@@ -541,7 +1451,141 @@ export default function DynamicSpellingStudentsScreen({
       recognizedText: studentText,
       hasErrors,
       errors,
+      tokens,
     };
+  };
+
+  // Chạy hoạt ảnh dò chậm từng chữ 1 -> N (dừng lâu hơn ở chữ sai + đọc giọng nhắc lỗi nếu bật)
+  const runSlowWordByWordSequence = useCallback(
+    (tokensList: InspectedWordToken[], startAt = 0) => {
+      stopWordInspectionTimer();
+      if (!tokensList || tokensList.length === 0) {
+        setIsInspectingWords(false);
+        return;
+      }
+
+      setIsInspectingWords(true);
+      setIsInspectPaused(false);
+      setInspectCurrentIdx(startAt);
+      setSelectedTokenIdx(startAt);
+
+      const stepFn = (idx: number) => {
+        if (idx >= tokensList.length) {
+          setIsInspectingWords(false);
+          setInspectCurrentIdx(tokensList.length - 1);
+          // Tự động chọn từ sai đầu tiên (nếu có) khi dò xong để học sinh dễ quan sát
+          const firstWrong = tokensList.find((t) => !t.isCorrect);
+          if (firstWrong) {
+            setSelectedTokenIdx(firstWrong.index);
+          }
+          return;
+        }
+
+        setInspectCurrentIdx(idx);
+        setSelectedTokenIdx(idx);
+
+        const tok = tokensList[idx];
+        const baseDelay = slowSpeedPreset === "very_slow_voice" ? 1450 : 850;
+        const stepDelay = tok.isCorrect ? baseDelay : baseDelay + 950;
+
+        if (!tok.isCorrect && slowSpeedPreset === "very_slow_voice") {
+          try {
+            Speech.stop();
+            Speech.speak(
+              `Chữ ${tok.studentWord} chưa đúng, viết chuẩn là ${tok.expectedWord}.`,
+              { language: "vi-VN", rate: 0.85 }
+            );
+          } catch (_) {}
+        }
+
+        inspectTimerRef.current = setTimeout(() => {
+          stepFn(idx + 1);
+        }, stepDelay);
+      };
+
+      stepFn(startAt);
+    },
+    [slowSpeedPreset, stopWordInspectionTimer]
+  );
+
+  const handleTogglePauseInspection = () => {
+    if (!gradingResult?.tokens?.length) return;
+    if (isInspectPaused) {
+      const nextIdx =
+        inspectCurrentIdx >= 0 && inspectCurrentIdx < gradingResult.tokens.length - 1
+          ? inspectCurrentIdx + 1
+          : 0;
+      runSlowWordByWordSequence(gradingResult.tokens, nextIdx);
+    } else {
+      stopWordInspectionTimer();
+      try {
+        Speech.stop();
+      } catch (_) {}
+      setIsInspectPaused(true);
+    }
+  };
+
+  const performHandwritingOcrFromPhoto = async (): Promise<{
+    text: string;
+    words: OcrWordFromAi[];
+  } | null> => {
+    let b64 = capturedImageBase64;
+    if (!b64 && capturedImageUri) {
+      b64 = await extractBase64FromUriFallback(capturedImageUri);
+      if (b64) setCapturedImageBase64(b64);
+    }
+
+    if (!b64) {
+      Alert.alert(
+        "Không đọc được dữ liệu ảnh",
+        "Em hãy chụp lại ảnh bài viết rõ nét hơn hoặc nhập nội dung chữ viết vào ô bên dưới để chấm điểm nhé!"
+      );
+      return null;
+    }
+
+    setIsOcrLoading(true);
+    try {
+      const res = await fetchWithRegion(API_ENDPOINTS.OCR_CHINH_TA_HS, {
+        method: "POST",
+        body: JSON.stringify({
+          image_base64: b64,
+          mime_type: capturedImageMime || "image/jpeg",
+          target_text: targetPrompt,
+          careful_mode: slowCarefulMode,
+        }),
+      });
+
+      const rawText = await res.text();
+      let data: any = null;
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        data = null;
+      }
+
+      if (!res.ok || !data?.success || typeof data?.transcribed_text !== "string") {
+        const msg =
+          data?.message ||
+          "Chưa kết nối được dịch vụ nhận dạng chữ viết tay trên Backend (hãy kiểm tra đã khởi động lại node backend/server.js chưa). Em cũng có thể gõ chữ trong ảnh vào ô nhập để đối chiếu ngay!";
+        Alert.alert("Chưa nhận dạng được ảnh chữ viết", msg);
+        return null;
+      }
+
+      const cleanTranscribed = data.transcribed_text.trim();
+      const wordsArr: OcrWordFromAi[] = Array.isArray(data.words) ? data.words : [];
+      setSubmissionText(cleanTranscribed);
+      setOcrWordsCache(wordsArr);
+      setIsManualTextEdited(false);
+      return { text: cleanTranscribed, words: wordsArr };
+    } catch (err: any) {
+      Alert.alert(
+        "Lỗi kết nối nhận dạng ảnh",
+        "Không gọi được API nhận dạng chữ viết tay (/api/ocr-chinh-ta-hs). Bạn hãy khởi động lại node backend/server.js hoặc nhập văn bản bài làm vào ô bên dưới nhé!"
+      );
+      return null;
+    } finally {
+      setIsOcrLoading(false);
+    }
   };
 
   const handleGradeSubmission = async () => {
@@ -561,10 +1605,46 @@ export default function DynamicSpellingStudentsScreen({
       return;
     }
 
-    const textToEvaluate = submissionText.trim() ? submissionText : targetPrompt;
-    const result = evaluateWritingAlgorithm(textToEvaluate, targetPrompt);
+    Keyboard.dismiss();
+    stopWordInspectionTimer();
+
+    let textToEvaluate = submissionText.trim();
+    let aiWordsToUse = ocrWordsCache;
+
+    // Nếu chưa có văn bản nhận dạng (hoặc người dùng chưa tự gõ tay), BẮT BUỘC nhận dạng OCR thật từ ảnh (TUYỆT ĐỐI KHÔNG copy đề bài gốc!)
+    if (!textToEvaluate || (!isManualTextEdited && ocrWordsCache.length === 0)) {
+      const ocrOut = await performHandwritingOcrFromPhoto();
+      if (!ocrOut || !ocrOut.text) {
+        return;
+      }
+      textToEvaluate = ocrOut.text;
+      aiWordsToUse = ocrOut.words;
+    }
+
+    const result = evaluateWritingAlgorithm(
+      textToEvaluate,
+      targetPrompt,
+      aiWordsToUse
+    );
     setGradingResult(result);
     setIsGraded(true);
+
+    if (slowCarefulMode && result.tokens.length > 0) {
+      runSlowWordByWordSequence(result.tokens, 0);
+      setTimeout(() => {
+        if (inspectorCardYRef.current > 0) {
+          scrollViewRef.current?.scrollTo({
+            y: Math.max(0, inspectorCardYRef.current - 20),
+            animated: true,
+          });
+        }
+      }, 200);
+    } else {
+      setIsInspectingWords(false);
+      setInspectCurrentIdx(result.tokens.length - 1);
+      const firstErr = result.tokens.find((t) => !t.isCorrect);
+      setSelectedTokenIdx(firstErr ? firstErr.index : 0);
+    }
 
     const userId =
       route?.params?.id_nguoi_dung || (params as any)?.id_nguoi_dung || 1;
@@ -639,7 +1719,20 @@ export default function DynamicSpellingStudentsScreen({
         </ImageBackground>
       </View>
 
-      <ScrollView contentContainerStyle={styles.scrollContent}>
+      <KeyboardAvoidingView
+        style={{ flex: 1 }}
+        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        keyboardVerticalOffset={Platform.OS === "ios" ? 10 : 0}
+      >
+        <ScrollView
+          ref={scrollViewRef}
+          keyboardShouldPersistTaps="handled"
+          automaticallyAdjustKeyboardInsets={true}
+          contentContainerStyle={[
+            styles.scrollContent,
+            keyboardHeight > 0 && { paddingBottom: keyboardHeight + 120 },
+          ]}
+        >
         {/* Nút chuyển bài gọn như tab chế độ (chỉ hiện khi lớp đó có từ 2 bài chính tả trở lên) */}
         {lessons.length > 1 && (
           <View style={styles.compactTabsRow}>
@@ -752,7 +1845,12 @@ export default function DynamicSpellingStudentsScreen({
         {/* ======================================================== */}
         {/* KHUNG 2: BÀI LÀM */}
         {/* ======================================================== */}
-        <View style={styles.storyBox}>
+        <View
+          style={styles.storyBox}
+          onLayout={(e) => {
+            khung2YRef.current = e.nativeEvent.layout.y;
+          }}
+        >
           <View style={styles.tabHeader}>
             <Text style={styles.tabTitle}>2. Bài làm</Text>
           </View>
@@ -784,7 +1882,12 @@ export default function DynamicSpellingStudentsScreen({
           </View>
 
           {hasCapturedImage && capturedImageUri ? (
-            <View style={styles.capturedImageContainer}>
+            <View
+              style={styles.capturedImageContainer}
+              onLayout={(e) => {
+                capturedContainerYRef.current = e.nativeEvent.layout.y;
+              }}
+            >
               <View style={styles.realPhotoCard}>
                 <Image
                   source={{ uri: capturedImageUri }}
@@ -800,18 +1903,61 @@ export default function DynamicSpellingStudentsScreen({
               </View>
               <Text style={styles.imageLabel}>📷 {capturedTime}</Text>
 
-              <View style={styles.ocrInputWrapper}>
-                <Text style={styles.ocrInputLabel}>
-                  ✍️ Nhập lại nội dung chữ viết trong ảnh (tuỳ chọn để đối chiếu lỗi từ):
-                </Text>
+              <View
+                style={styles.ocrInputWrapper}
+                onLayout={(e) => {
+                  ocrBoxYRef.current = e.nativeEvent.layout.y;
+                }}
+              >
+                <View style={styles.ocrLabelHeaderRow}>
+                  <Text style={[styles.ocrInputLabel, { flex: 1, marginBottom: 0 }]}>
+                    ✍️ Văn bản nhận dạng từ ảnh (tự động điền khi chấm hoặc gõ chỉnh tay):
+                  </Text>
+                  <View style={{ flexDirection: "row", gap: 6 }}>
+                    {capturedImageUri && !isOcrLoading && (
+                      <TouchableOpacity
+                        style={styles.rescanPhotoBtn}
+                        onPress={async () => {
+                          Keyboard.dismiss();
+                          await performHandwritingOcrFromPhoto();
+                        }}
+                      >
+                        <Text style={styles.rescanPhotoBtnText}>🔍 Quét ảnh</Text>
+                      </TouchableOpacity>
+                    )}
+                    {keyboardHeight > 0 && (
+                      <TouchableOpacity
+                        style={styles.dismissKeyboardBtn}
+                        onPress={() => Keyboard.dismiss()}
+                      >
+                        <Text style={styles.dismissKeyboardBtnText}>Ẩn phím ✓</Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                </View>
                 <TextInput
                   style={styles.ocrTextInput}
-                  placeholder="Nhập nội dung bài làm của em nếu muốn kiểm tra chi tiết từng từ..."
+                  placeholder="Nhấn 'Chấm điểm' bên dưới để AI tự đọc chữ viết tay trong ảnh (hoặc gõ vào đây)..."
                   placeholderTextColor="#94A3B8"
                   multiline
+                  textAlignVertical="top"
+                  scrollEnabled={false}
                   value={submissionText}
+                  onFocus={() => {
+                    isOcrFocusedRef.current = true;
+                    scrollToOcrInput(150);
+                  }}
+                  onBlur={() => {
+                    isOcrFocusedRef.current = false;
+                  }}
+                  onContentSizeChange={() => {
+                    if (isOcrFocusedRef.current) {
+                      scrollToOcrInput(60);
+                    }
+                  }}
                   onChangeText={(txt) => {
                     setSubmissionText(txt);
+                    setIsManualTextEdited(true);
                     setIsGraded(false);
                   }}
                 />
@@ -824,31 +1970,319 @@ export default function DynamicSpellingStudentsScreen({
             </View>
           )}
 
+          {/* BẢNG CHỌN CHẾ ĐỘ DÒ TỪNG CHỮ THẬT CHẬM VÀ KỸ CÀNG */}
+          <View style={styles.carefulModeCard}>
+            <View style={styles.carefulModeTopRow}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.carefulModeTitle}>
+                  🔎 Chế độ dò từng chữ thật chậm & kỹ càng
+                </Text>
+                <Text style={styles.carefulModeSub}>
+                  Soi từng chữ cái, phụ âm đầu (ch/tr, s/x...), vần và vị trí đặt dấu thanh
+                </Text>
+              </View>
+              <TouchableOpacity
+                style={[
+                  styles.carefulToggleBtn,
+                  slowCarefulMode
+                    ? styles.carefulToggleBtnOn
+                    : styles.carefulToggleBtnOff,
+                ]}
+                onPress={() => setSlowCarefulMode((prev) => !prev)}
+                activeOpacity={0.8}
+              >
+                <Text
+                  style={[
+                    styles.carefulToggleBtnText,
+                    slowCarefulMode
+                      ? { color: "#FFFFFF" }
+                      : { color: "#475569" },
+                  ]}
+                >
+                  {slowCarefulMode ? "ĐANG BẬT" : "TẮT"}
+                </Text>
+              </TouchableOpacity>
+            </View>
+
+            {slowCarefulMode && (
+              <View style={styles.speedPresetRow}>
+                <TouchableOpacity
+                  style={[
+                    styles.speedPresetBtn,
+                    slowSpeedPreset === "slow" && styles.speedPresetBtnActive,
+                  ]}
+                  onPress={() => setSlowSpeedPreset("slow")}
+                >
+                  <Text
+                    style={[
+                      styles.speedPresetText,
+                      slowSpeedPreset === "slow" && styles.speedPresetTextActive,
+                    ]}
+                  >
+                    🐢 Dò chậm từng chữ
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[
+                    styles.speedPresetBtn,
+                    slowSpeedPreset === "very_slow_voice" &&
+                      styles.speedPresetBtnActive,
+                  ]}
+                  onPress={() => setSlowSpeedPreset("very_slow_voice")}
+                >
+                  <Text
+                    style={[
+                      styles.speedPresetText,
+                      slowSpeedPreset === "very_slow_voice" &&
+                        styles.speedPresetTextActive,
+                    ]}
+                  >
+                    🗣️ Rất chậm + Đọc lỗi
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            )}
+          </View>
+
           <TouchableOpacity
             style={[
               styles.submitGradingButton,
-              (!hasCapturedImage || !capturedImageUri) &&
+              (!hasCapturedImage || !capturedImageUri || isOcrLoading) &&
                 styles.submitGradingButtonDisabled,
             ]}
             onPress={handleGradeSubmission}
+            disabled={isOcrLoading}
             activeOpacity={0.85}
           >
-            <Text style={styles.submitGradingButtonText}>
-              🚀 Chấm điểm bài viết tay
-            </Text>
+            {isOcrLoading ? (
+              <View style={styles.ocrLoadingRow}>
+                <ActivityIndicator color="#FFFFFF" size="small" />
+                <Text style={styles.submitGradingButtonText}>
+                  🔍 AI đang soi kỹ từng nét chữ & dấu thanh...
+                </Text>
+              </View>
+            ) : (
+              <Text style={styles.submitGradingButtonText}>
+                {slowCarefulMode
+                  ? "🔎 Dò chậm từng chữ & Chấm điểm"
+                  : "🚀 Chấm điểm bài viết tay"}
+              </Text>
+            )}
           </TouchableOpacity>
         </View>
 
         {/* ======================================================== */}
-        {/* KHUNG 3: ĐỀ BÀI GỐC */}
+        {/* BÀN SOI DÒ TỪNG CHỮ CÁI & DẤU THANH THẬT CHẬM, KỸ CÀNG */}
         {/* ======================================================== */}
-        {showResults && (
-          <View style={styles.storyBox}>
-            <View style={styles.tabHeader}>
-              <Text style={styles.tabTitle}>3. Đề bài gốc</Text>
+        {showResults && gradingResult && gradingResult.tokens.length > 0 && (
+          <View
+            style={[styles.storyBox, styles.inspectorStoryBox]}
+            onLayout={(e) => {
+              inspectorCardYRef.current = e.nativeEvent.layout.y;
+            }}
+          >
+            <View style={[styles.tabHeader, styles.inspectorTabHeader]}>
+              <Text style={styles.inspectorTabTitle}>
+                🔎 Dò từng chữ thật chậm & kỹ càng
+              </Text>
             </View>
 
-            <Text style={styles.originalTargetTitle}>VĂN BẢN CHUẨN ĐỐI CHIẾU</Text>
+            {/* Thanh tiến trình & nút điều khiển dò chậm */}
+            <View style={styles.inspectorHeaderRow}>
+              <Text style={styles.inspectorStatusText}>
+                {isInspectingWords
+                  ? isInspectPaused
+                    ? `⏸ Đang tạm dừng ở chữ ${Math.min(inspectCurrentIdx + 1, gradingResult.tokens.length)}/${gradingResult.tokens.length}`
+                    : `🔎 Đang soi kỹ chữ ${Math.min(inspectCurrentIdx + 1, gradingResult.tokens.length)}/${gradingResult.tokens.length}...`
+                  : `✅ Đã dò kỹ ${gradingResult.tokens.length}/${gradingResult.tokens.length} chữ (${gradingResult.errors.length} lỗi)`}
+              </Text>
+
+              <View style={styles.inspectorControlRow}>
+                {isInspectingWords && (
+                  <TouchableOpacity
+                    style={styles.inspectorCtrlBtn}
+                    onPress={handleTogglePauseInspection}
+                  >
+                    <Text style={styles.inspectorCtrlBtnText}>
+                      {isInspectPaused ? "▶ Tiếp tục" : "⏸ Dừng"}
+                    </Text>
+                  </TouchableOpacity>
+                )}
+                <TouchableOpacity
+                  style={[styles.inspectorCtrlBtn, styles.inspectorReplayBtn]}
+                  onPress={() => runSlowWordByWordSequence(gradingResult.tokens, 0)}
+                >
+                  <Text style={[styles.inspectorCtrlBtnText, { color: "#FFFFFF" }]}>
+                    🔄 Dò lại chậm
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            </View>
+
+            {/* Thanh tiến độ quét từng từ */}
+            <View style={styles.inspectorProgressTrack}>
+              <View
+                style={[
+                  styles.inspectorProgressFill,
+                  {
+                    width: `${
+                      gradingResult.tokens.length > 0
+                        ? Math.min(
+                            100,
+                            ((Math.max(0, inspectCurrentIdx) + 1) /
+                              gradingResult.tokens.length) *
+                              100
+                          )
+                        : 100
+                    }%`,
+                  },
+                ]}
+              />
+            </View>
+
+            {/* Kính lúp soi từng chữ cái & dấu thanh của chữ đang chọn / đang quét */}
+            {(() => {
+              const activeIdx =
+                selectedTokenIdx !== null &&
+                selectedTokenIdx >= 0 &&
+                selectedTokenIdx < gradingResult.tokens.length
+                  ? selectedTokenIdx
+                  : Math.max(0, Math.min(inspectCurrentIdx, gradingResult.tokens.length - 1));
+              const activeTok = gradingResult.tokens[activeIdx];
+              if (!activeTok) return null;
+
+              return (
+                <View
+                  style={[
+                    styles.lensCard,
+                    activeTok.isCorrect
+                      ? styles.lensCardCorrect
+                      : styles.lensCardWrong,
+                  ]}
+                >
+                  <Text style={styles.lensWordCounter}>
+                    Chữ thứ {activeTok.index + 1} (Dòng {activeTok.lineIndex + 1}) —{" "}
+                    {activeTok.isCorrect ? "✅ CHÍNH XÁC" : "❌ PHÁT HIỆN LỖI"}
+                  </Text>
+
+                  <View style={styles.lensCompareRow}>
+                    <View style={styles.lensColumn}>
+                      <Text style={styles.lensColLabel}>Chữ trong bài làm:</Text>
+                      <View style={styles.charTilesRow}>
+                        {activeTok.charCells.map((cell, ci) => (
+                          <View
+                            key={ci}
+                            style={[
+                              styles.charTile,
+                              cell.ok ? styles.charTileOk : styles.charTileWrong,
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.charTileText,
+                                cell.ok
+                                  ? styles.charTileTextOk
+                                  : styles.charTileTextWrong,
+                              ]}
+                            >
+                              {cell.char}
+                            </Text>
+                          </View>
+                        ))}
+                      </View>
+                    </View>
+
+                    <Text style={styles.lensArrow}>➔</Text>
+
+                    <View style={styles.lensColumn}>
+                      <Text style={styles.lensColLabel}>Chữ chuẩn SGK:</Text>
+                      <View style={styles.expectedWordPill}>
+                        <Text style={styles.expectedWordPillText}>
+                          {activeTok.expectedWord}
+                        </Text>
+                      </View>
+                    </View>
+                  </View>
+
+                  <Text
+                    style={[
+                      styles.lensDetailText,
+                      activeTok.isCorrect
+                        ? { color: "#166534" }
+                        : { color: "#991B1B" },
+                    ]}
+                  >
+                    {activeTok.isCorrect ? "✓ " : "⚠️ "}
+                    {activeTok.detail}
+                  </Text>
+                </View>
+              );
+            })()}
+
+            {/* Danh sách toàn bộ các từ được dò lần lượt (chạm vào từ bất kỳ để soi từng chữ cái) */}
+            <Text style={styles.tokensSectionHint}>
+              👆 Chạm vào bất kỳ chữ nào bên dưới để soi chi tiết từng chữ cái & dấu thanh:
+            </Text>
+            <View style={styles.tokensWrapGrid}>
+              {gradingResult.tokens.map((tok) => {
+                const isScanned = !isInspectingWords || tok.index <= inspectCurrentIdx;
+                const isCurrentScanning =
+                  isInspectingWords && tok.index === inspectCurrentIdx;
+                const isSelected = selectedTokenIdx === tok.index;
+
+                return (
+                  <TouchableOpacity
+                    key={tok.index}
+                    activeOpacity={0.75}
+                    onPress={() => setSelectedTokenIdx(tok.index)}
+                    style={[
+                      styles.wordTokenChip,
+                      !isScanned && styles.wordTokenPending,
+                      isScanned && tok.isCorrect && styles.wordTokenCorrect,
+                      isScanned && !tok.isCorrect && styles.wordTokenWrong,
+                      isCurrentScanning && styles.wordTokenScanning,
+                      isSelected && styles.wordTokenSelectedBorder,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.wordTokenText,
+                        !isScanned && { color: "#94A3B8" },
+                        isScanned && tok.isCorrect && { color: "#166534" },
+                        isScanned && !tok.isCorrect && { color: "#DC2626" },
+                      ]}
+                    >
+                      {isCurrentScanning ? "🔎 " : ""}
+                      {tok.studentWord}
+                      {isScanned ? (tok.isCorrect ? " ✓" : " ✗") : ""}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          </View>
+        )}
+
+        {/* ======================================================== */}
+        {/* KHUNG 3: ĐỀ BÀI GỐC & VĂN BẢN NHẬN DẠNG ĐƯỢC */}
+        {/* ======================================================== */}
+        {showResults && gradingResult && (
+          <View style={styles.storyBox}>
+            <View style={styles.tabHeader}>
+              <Text style={styles.tabTitle}>3. Đối chiếu văn bản</Text>
+            </View>
+
+            <Text style={styles.originalTargetTitle}>CHỮ VIẾT TAY NHẬN DẠNG TỪ ẢNH</Text>
+            <View style={styles.recognizedStudentBox}>
+              <Text style={styles.recognizedStudentParagraph}>
+                {gradingResult.recognizedText || "Chưa có văn bản nhận dạng"}
+              </Text>
+            </View>
+
+            <Text style={[styles.originalTargetTitle, { marginTop: 14 }]}>
+              ĐỀ BÀI GỐC CHUẨN ĐỐI CHIẾU
+            </Text>
             <View style={styles.originalTargetBox}>
               <Text style={styles.originalTargetParagraph}>
                 {targetPrompt || "Chưa có đề bài gốc"}
@@ -873,16 +2307,24 @@ export default function DynamicSpellingStudentsScreen({
               <Text style={{ fontWeight: "700" }}>
                 {gradingResult.errors.length} lỗi chính tả
               </Text>
-              . Vị trí viết sai đã được khoanh tròn đỏ trên hình:
+              . Vị trí chữ viết sai đã được khoanh tròn đỏ trên ảnh bài làm:
             </Text>
 
             {capturedImageUri && (
               <View style={styles.annotatedImageWrapper}>
-                <View style={styles.realPhotoCard}>
+                <View
+                  style={[
+                    styles.realPhotoCard,
+                    {
+                      height: undefined,
+                      aspectRatio: capturedImageAspect || 1.75,
+                    },
+                  ]}
+                >
                   <Image
                     source={{ uri: capturedImageUri }}
                     style={styles.realPhotoImage}
-                    resizeMode="contain"
+                    resizeMode="stretch"
                   />
                   {gradingResult.errors.map((err, idx) => (
                     <View
@@ -890,9 +2332,13 @@ export default function DynamicSpellingStudentsScreen({
                       style={[
                         styles.circleHighlight,
                         {
-                          top: `${Math.round(err.boxTopRatio * 100)}%`,
-                          left: `${Math.round(err.boxLeftRatio * 100)}%`,
-                          width: `${Math.round(err.boxWidthRatio * 100)}%`,
+                          top: `${Math.max(0, Math.min(92, err.boxTopRatio * 100))}%`,
+                          left: `${Math.max(0, Math.min(92, err.boxLeftRatio * 100))}%`,
+                          width: `${Math.max(8, Math.min(48, err.boxWidthRatio * 100))}%`,
+                          height: `${Math.max(
+                            14,
+                            Math.min(45, (err.boxHeightRatio || 0.22) * 100)
+                          )}%`,
                         },
                       ]}
                     />
@@ -904,19 +2350,26 @@ export default function DynamicSpellingStudentsScreen({
             {gradingResult.errors.length > 0 && (
               <View style={styles.errorListCard}>
                 <Text style={styles.errorListCardHeader}>
-                  🔍 Chi tiết các từ bị khoanh tròn:
+                  🔍 Chi tiết từng chữ bị khoanh tròn:
                 </Text>
                 {gradingResult.errors.map((err, idx) => (
-                  <View key={idx} style={styles.errorItemRow}>
-                    <Text style={styles.errorItemWrong}>
-                      ❌ Viết sai:{" "}
-                      <Text style={styles.boldRed}>{err.wrongWord}</Text>
-                    </Text>
-                    <Text style={styles.errorItemArrow}>➔</Text>
-                    <Text style={styles.errorItemCorrect}>
-                      Chuẩn:{" "}
-                      <Text style={styles.boldGreen}>{err.correctWord}</Text>
-                    </Text>
+                  <View key={idx} style={styles.errorDetailBlock}>
+                    <View style={styles.errorItemRow}>
+                      <Text style={styles.errorItemWrong}>
+                        ❌ Viết sai:{" "}
+                        <Text style={styles.boldRed}>{err.wrongWord}</Text>
+                      </Text>
+                      <Text style={styles.errorItemArrow}>➔</Text>
+                      <Text style={styles.errorItemCorrect}>
+                        Chuẩn:{" "}
+                        <Text style={styles.boldGreen}>{err.correctWord}</Text>
+                      </Text>
+                    </View>
+                    {err.detail ? (
+                      <Text style={styles.errorExplanationSub}>
+                        ↳ {err.detail}
+                      </Text>
+                    ) : null}
                   </View>
                 ))}
               </View>
@@ -1016,9 +2469,10 @@ export default function DynamicSpellingStudentsScreen({
             )}
           </View>
         )}
-      </ScrollView>
+        </ScrollView>
+      </KeyboardAvoidingView>
 
-      <Footer />
+      {keyboardHeight === 0 && <Footer />}
     </SafeAreaView>
   );
 }
@@ -1297,6 +2751,24 @@ const styles = StyleSheet.create({
     width: "100%",
     marginTop: 10,
   },
+  ocrLabelHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    marginBottom: 6,
+  },
+  dismissKeyboardBtn: {
+    backgroundColor: "#DBEAFE",
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  dismissKeyboardBtnText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#1D4ED8",
+  },
   ocrInputLabel: {
     fontSize: 12.5,
     fontWeight: "600",
@@ -1386,11 +2858,317 @@ const styles = StyleSheet.create({
   },
   circleHighlight: {
     position: "absolute",
-    height: 30,
-    borderRadius: 15,
+    borderRadius: 12,
     borderWidth: 2.5,
     borderColor: "#DC2626",
-    backgroundColor: "rgba(220, 38, 38, 0.15)",
+    backgroundColor: "rgba(220, 38, 38, 0.16)",
+  },
+  rescanPhotoBtn: {
+    backgroundColor: "#FEF3C7",
+    borderWidth: 1,
+    borderColor: "#F59E0B",
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  rescanPhotoBtnText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#B45309",
+  },
+  carefulModeCard: {
+    backgroundColor: "#F0F9FF",
+    borderWidth: 1.5,
+    borderColor: "#7DD3FC",
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 12,
+  },
+  carefulModeTopRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+  },
+  carefulModeTitle: {
+    fontSize: 13.5,
+    fontWeight: "800",
+    color: "#0369A1",
+  },
+  carefulModeSub: {
+    fontSize: 11.5,
+    color: "#475569",
+    marginTop: 2,
+    lineHeight: 16,
+  },
+  carefulToggleBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 16,
+    minWidth: 78,
+    alignItems: "center",
+  },
+  carefulToggleBtnOn: {
+    backgroundColor: "#0284C7",
+  },
+  carefulToggleBtnOff: {
+    backgroundColor: "#E2E8F0",
+  },
+  carefulToggleBtnText: {
+    fontSize: 11.5,
+    fontWeight: "800",
+  },
+  speedPresetRow: {
+    flexDirection: "row",
+    gap: 8,
+    marginTop: 10,
+  },
+  speedPresetBtn: {
+    flex: 1,
+    paddingVertical: 7,
+    paddingHorizontal: 8,
+    borderRadius: 9,
+    borderWidth: 1,
+    borderColor: "#BAE6FD",
+    backgroundColor: "#FFFFFF",
+    alignItems: "center",
+  },
+  speedPresetBtnActive: {
+    backgroundColor: "#0284C7",
+    borderColor: "#0284C7",
+  },
+  speedPresetText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#0369A1",
+  },
+  speedPresetTextActive: {
+    color: "#FFFFFF",
+  },
+  ocrLoadingRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+  },
+  inspectorStoryBox: {
+    borderColor: "#0284C7",
+    backgroundColor: "#F8FDFF",
+  },
+  inspectorTabHeader: {
+    borderColor: "#0284C7",
+  },
+  inspectorTabTitle: {
+    fontSize: 13.5,
+    fontWeight: "800",
+    color: "#0369A1",
+  },
+  inspectorHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 8,
+    marginTop: 6,
+    marginBottom: 8,
+  },
+  inspectorStatusText: {
+    fontSize: 13,
+    fontWeight: "700",
+    color: "#0F172A",
+    flex: 1,
+  },
+  inspectorControlRow: {
+    flexDirection: "row",
+    gap: 6,
+  },
+  inspectorCtrlBtn: {
+    backgroundColor: "#E0F2FE",
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  inspectorReplayBtn: {
+    backgroundColor: "#0284C7",
+  },
+  inspectorCtrlBtnText: {
+    fontSize: 12,
+    fontWeight: "700",
+    color: "#0369A1",
+  },
+  inspectorProgressTrack: {
+    height: 7,
+    backgroundColor: "#E2E8F0",
+    borderRadius: 4,
+    overflow: "hidden",
+    marginBottom: 12,
+  },
+  inspectorProgressFill: {
+    height: "100%",
+    backgroundColor: "#0284C7",
+  },
+  lensCard: {
+    borderRadius: 14,
+    padding: 12,
+    borderWidth: 1.5,
+    marginBottom: 12,
+  },
+  lensCardCorrect: {
+    backgroundColor: "#F0FDF4",
+    borderColor: "#86EFAC",
+  },
+  lensCardWrong: {
+    backgroundColor: "#FEF2F2",
+    borderColor: "#FCA5A5",
+  },
+  lensWordCounter: {
+    fontSize: 12,
+    fontWeight: "800",
+    color: "#334155",
+    marginBottom: 8,
+  },
+  lensCompareRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    flexWrap: "wrap",
+    gap: 8,
+    marginBottom: 8,
+  },
+  lensColumn: {
+    flex: 1,
+    minWidth: 115,
+  },
+  lensColLabel: {
+    fontSize: 11.5,
+    color: "#64748B",
+    fontWeight: "600",
+    marginBottom: 4,
+  },
+  charTilesRow: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 4,
+  },
+  charTile: {
+    minWidth: 26,
+    height: 32,
+    paddingHorizontal: 5,
+    borderRadius: 6,
+    borderWidth: 1.5,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  charTileOk: {
+    backgroundColor: "#DCFCE7",
+    borderColor: "#22C55E",
+  },
+  charTileWrong: {
+    backgroundColor: "#FEE2E2",
+    borderColor: "#EF4444",
+  },
+  charTileText: {
+    fontSize: 16,
+    fontWeight: "800",
+  },
+  charTileTextOk: {
+    color: "#15803D",
+  },
+  charTileTextWrong: {
+    color: "#DC2626",
+  },
+  lensArrow: {
+    fontSize: 18,
+    fontWeight: "800",
+    color: "#64748B",
+    marginTop: 14,
+  },
+  expectedWordPill: {
+    backgroundColor: "#DCFCE7",
+    borderWidth: 1.5,
+    borderColor: "#22C55E",
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    alignSelf: "flex-start",
+  },
+  expectedWordPillText: {
+    fontSize: 16,
+    fontWeight: "800",
+    color: "#166534",
+  },
+  lensDetailText: {
+    fontSize: 12.5,
+    fontWeight: "700",
+    lineHeight: 18,
+  },
+  tokensSectionHint: {
+    fontSize: 12,
+    color: "#475569",
+    fontStyle: "italic",
+    marginBottom: 8,
+  },
+  tokensWrapGrid: {
+    flexDirection: "row",
+    flexWrap: "wrap",
+    gap: 7,
+  },
+  wordTokenChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 10,
+    borderWidth: 1.5,
+  },
+  wordTokenPending: {
+    backgroundColor: "#F8FAFC",
+    borderColor: "#E2E8F0",
+  },
+  wordTokenCorrect: {
+    backgroundColor: "#F0FDF4",
+    borderColor: "#86EFAC",
+  },
+  wordTokenWrong: {
+    backgroundColor: "#FEF2F2",
+    borderColor: "#F87171",
+  },
+  wordTokenScanning: {
+    backgroundColor: "#FEF9C3",
+    borderColor: "#EAB308",
+    transform: [{ scale: 1.05 }],
+  },
+  wordTokenSelectedBorder: {
+    borderWidth: 2.5,
+    borderColor: "#0284C7",
+  },
+  wordTokenText: {
+    fontSize: 14,
+    fontWeight: "700",
+  },
+  recognizedStudentBox: {
+    backgroundColor: "#FFFBEB",
+    borderWidth: 1.5,
+    borderColor: "#FDE68A",
+    borderRadius: 12,
+    padding: 14,
+  },
+  recognizedStudentParagraph: {
+    fontSize: 16,
+    fontWeight: "600",
+    lineHeight: 26,
+    color: "#78350F",
+  },
+  errorDetailBlock: {
+    marginBottom: 8,
+    paddingBottom: 6,
+    borderBottomWidth: 1,
+    borderBottomColor: "#FECACA",
+  },
+  errorExplanationSub: {
+    fontSize: 12,
+    color: "#991B1B",
+    fontStyle: "italic",
+    marginTop: 2,
+    lineHeight: 17,
   },
   errorListCard: {
     backgroundColor: "#FEF2F2",

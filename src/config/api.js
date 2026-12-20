@@ -3,7 +3,7 @@ import Constants from 'expo-constants';
 import { Platform } from 'react-native';
 
 const resolveDynamicBaseUrl = () => {
-  // 1. Trên môi trường Web trình duyệt máy tính: nếu đang chạy trên localhost/127.0.0.1 thì ưu tiên cùng hostname cổng 5000
+  // 1. Trên môi trường Web trình duyệt máy tính: ưu tiên cùng hostname cổng 5000
   if (Platform.OS === 'web' && typeof window !== 'undefined' && window.location?.hostname) {
     const host = window.location.hostname;
     if (host === 'localhost' || host === '127.0.0.1' || /^\d+\.\d+\.\d+\.\d+$/.test(host)) {
@@ -11,19 +11,32 @@ const resolveDynamicBaseUrl = () => {
     }
   }
 
-  // 2. Tự động nhận diện IP mạng LAN hiện tại của máy chạy Expo Metro Bundler (khi đổi Wi-Fi vẫn không bị lỗi)
+  // 2. Tự động nhận diện host từ Expo Metro Bundler (hỗ trợ cả thiết bị thật LAN, Android Emulator & iOS Simulator)
   const hostUri =
     Constants.expoConfig?.hostUri ||
     Constants.manifest2?.extra?.expoGo?.debuggerHost ||
     Constants.manifest?.debuggerHost ||
     '';
   const metroHost = String(hostUri).split(':')[0].trim();
-  if (metroHost && /^\d+\.\d+\.\d+\.\d+$/.test(metroHost)) {
-    return `http://${metroHost}:5000`;
+
+  if (metroHost) {
+    // Máy ảo Android truy cập localhost của máy tính Windows qua 10.0.2.2
+    if (metroHost === 'localhost' || metroHost === '127.0.0.1') {
+      return Platform.OS === 'android' ? 'http://10.0.2.2:5000' : 'http://localhost:5000';
+    }
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(metroHost)) {
+      return `http://${metroHost}:5000`;
+    }
   }
 
-  // 3. Fallback về biến môi trường hoặc localhost
-  return process.env.EXPO_PUBLIC_API_URL || 'http://localhost:5000';
+  // 3. Fallback theo nền tảng (tránh kẹt vào IP Wi-Fi cũ khi chạy máy ảo Android/iOS)
+  if (process.env.EXPO_PUBLIC_API_URL) {
+    return process.env.EXPO_PUBLIC_API_URL;
+  }
+  if (Platform.OS === 'android') {
+    return 'http://10.0.2.2:5000';
+  }
+  return 'http://localhost:5000';
 };
 
 export const BASE_URL = resolveDynamicBaseUrl();
@@ -53,6 +66,7 @@ export const API_ENDPOINTS = {
   GET_KET_QUA_CHINH_TA_HS: `${BASE_URL}/api/ket-qua-chinh-ta-hs`,
   SAVE_YEU_CAU_OCR: `${BASE_URL}/api/yeu-cau-ocr`,
   GET_YEU_CAU_OCR: `${BASE_URL}/api/yeu-cau-ocr`,
+  OCR_CHINH_TA_HS: `${BASE_URL}/api/ocr-chinh-ta-hs`,
 
   // Luyện đọc học sinh (bai_doc, doan_van, tu_kho, cau_hoi_bai_doc, am_thanh_bai_doc, chu_de)
   GET_CHU_DE: `${BASE_URL}/api/chu-de`,

@@ -1,7 +1,9 @@
+import { API_ENDPOINTS } from "@/config/api";
+import { useFocusEffect } from "@react-navigation/native";
 import { useEvent } from "expo";
 import { useLocalSearchParams } from "expo-router";
 import { useVideoPlayer, VideoView } from "expo-video";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Dimensions,
   FlatList,
@@ -13,9 +15,14 @@ import {
   Text,
   View,
 } from "react-native";
-import { SafeAreaView } from "react-native-safe-area-context"; // ← đổi ở đây
+import { SafeAreaView } from "react-native-safe-area-context";
 import Footer from "../../Footer";
 import Header, { ClassInfo } from "../Header";
+import {
+  cleanDbString,
+  fetchWithRegion,
+  resolveAdminVideoUri,
+} from "../primaryMediaUtils";
 
 const { width } = Dimensions.get("window");
 
@@ -45,8 +52,19 @@ const LETTER_LABELS: Record<string, string> = {
 
 const LETTERS = Object.keys(VIDEO_MAP);
 
+interface ChuLuyenVietRow {
+  id: number;
+  bai_luyen_id: number;
+  ma_key: string;
+  nhan_hien_thi: string;
+  duong_dan_video?: string | null;
+  thu_tu?: number;
+}
+
 export default function WritingPracticeWeek1Detail({ navigation, route }: any) {
   const params = useLocalSearchParams<{ ho_ten?: string; ten_ky_nang?: string }>();
+  const baiLuyenId = Number(route?.params?.bai_luyen_id || 1);
+
   const [name, setName] = useState<string>(
     route?.params?.ho_ten || route?.params?.name || params?.ho_ten || "Mai Thanh An"
   );
@@ -62,8 +80,66 @@ export default function WritingPracticeWeek1Detail({ navigation, route }: any) {
     route?.params?.ten_ky_nang || params?.ten_ky_nang || "Luyện viết lớp 1"
   );
 
+  const [dbItems, setDbItems] = useState<ChuLuyenVietRow[]>([]);
+  const [failedVideoKeys, setFailedVideoKeys] = useState<Record<string, boolean>>({});
   const [currentLetter, setCurrentLetter] = useState("a");
   const [showLetterPicker, setShowLetterPicker] = useState(false);
+
+  const loadChuLuyenViet = useCallback(async () => {
+    try {
+      let res = await fetchWithRegion(
+        `${API_ENDPOINTS.GET_CHU_LUYEN_VIET}?bai_luyen_id=${baiLuyenId}`
+      );
+      let rows: ChuLuyenVietRow[] = res.ok ? await res.json() : [];
+      if ((!Array.isArray(rows) || rows.length === 0) && baiLuyenId !== 1) {
+        const fallbackRes = await fetchWithRegion(
+          `${API_ENDPOINTS.GET_CHU_LUYEN_VIET}?bai_luyen_id=1`
+        );
+        if (fallbackRes.ok) rows = await fallbackRes.json();
+      }
+      if (Array.isArray(rows) && rows.length > 0) {
+        setDbItems(rows);
+        setFailedVideoKeys({});
+        setCurrentLetter((prev) =>
+          rows.some((r) => r.ma_key === prev) ? prev : rows[0].ma_key
+        );
+      }
+    } catch (err) {
+      console.log("Dùng video luyện viết mặc định cục bộ:", err);
+    }
+  }, [baiLuyenId]);
+
+  useFocusEffect(
+    useCallback(() => {
+      loadChuLuyenViet();
+    }, [loadChuLuyenViet])
+  );
+
+  const letterList = useMemo(() => {
+    if (dbItems.length > 0) return dbItems.map((r) => r.ma_key);
+    return LETTERS;
+  }, [dbItems]);
+
+  const labelMap = useMemo(() => {
+    const merged: Record<string, string> = { ...LETTER_LABELS };
+    dbItems.forEach((r) => {
+      const lbl = cleanDbString(r.nhan_hien_thi);
+      if (r.ma_key && lbl) merged[r.ma_key] = lbl;
+    });
+    return merged;
+  }, [dbItems]);
+
+  const resolveVideoSourceForKey = useCallback(
+    (key: string) => {
+      const found = dbItems.find((r) => r.ma_key === key);
+      if (found && !failedVideoKeys[key]) {
+        const remoteUri = resolveAdminVideoUri(found.duong_dan_video);
+        if (remoteUri) return { uri: remoteUri };
+      }
+      return VIDEO_MAP[key] || VIDEO_MAP.a;
+    },
+    [dbItems, failedVideoKeys]
+  );
 
   useEffect(() => {
     const incomingName = route?.params?.ho_ten || route?.params?.name || params?.ho_ten;
@@ -71,44 +147,42 @@ export default function WritingPracticeWeek1Detail({ navigation, route }: any) {
     if (route?.params?.selectedClass) setSelectedClass(route.params.selectedClass);
     if (route?.params?.classes && route.params.classes.length > 0) setClasses(route.params.classes);
     if (route?.params?.ten_ky_nang || params?.ten_ky_nang) {
-      setTenKyNang(route?.params?.ten_ky_nang || params?.ten_ky_nang);
+      setTenKyNang(route?.params?.ten_ky_nang || (params?.ten_ky_nang as string));
     }
   }, [route?.params, (params as any)?.ho_ten, (params as any)?.ten_ky_nang]);
 
   // ===== Tạo player =====
-  const player = useVideoPlayer(VIDEO_MAP[currentLetter], (player) => {
-    player.loop = false;
+  const player = useVideoPlayer(VIDEO_MAP.a, (p) => {
+    p.loop = false;
   });
 
-  // Lắng nghe trạng thái playing để cập nhật UI
+  // Lắng nghe trạng thái playing & fallback nếu file video /uploads từ Admin gặp lỗi tải
   const { isPlaying } = useEvent(player, "playingChange", {
     isPlaying: player.playing,
   });
 
-  // Khi đổi chữ cái
   useEffect(() => {
-    const changeVideo = async () => {
-      try {
-        await player.replaceAsync(VIDEO_MAP[currentLetter]);
-        player.pause(); // dừng khi đổi video
-      } catch (e) {
-        console.log("Lỗi đổi video:", e);
+    const sub = player.addListener("statusChange", ({ status }: any) => {
+      if (status === "error" && !failedVideoKeys[currentLetter]) {
+        setFailedVideoKeys((prev) => ({ ...prev, [currentLetter]: true }));
       }
-    };
-    changeVideo();
-  }, [currentLetter]);
+    });
+    return () => sub.remove();
+  }, [player, currentLetter, failedVideoKeys]);
 
-  // Khi đổi chữ cái → dùng replaceAsync (tránh warning iOS)
+  // Khi đổi chữ cái hoặc khi tải xong danh sách video từ Admin
   useEffect(() => {
     const changeVideo = async () => {
       try {
-        await player.replaceAsync(VIDEO_MAP[currentLetter]);
+        const nextSource = resolveVideoSourceForKey(currentLetter);
+        await player.replaceAsync(nextSource);
+        player.pause();
       } catch (e) {
         console.log("Lỗi đổi video:", e);
       }
     };
     changeVideo();
-  }, [currentLetter]);
+  }, [currentLetter, resolveVideoSourceForKey, player]);
 
   useEffect(() => {
     if (params.ho_ten) setName(params.ho_ten);
@@ -157,7 +231,7 @@ export default function WritingPracticeWeek1Detail({ navigation, route }: any) {
             onPress={() => setShowLetterPicker(true)}
           >
             <Text style={styles.tabTitle}>
-              Chọn chữ {LETTER_LABELS[currentLetter] || currentLetter} ▽
+              Chọn chữ {labelMap[currentLetter] || currentLetter} ▽
             </Text>
           </Pressable>
 
@@ -210,7 +284,7 @@ export default function WritingPracticeWeek1Detail({ navigation, route }: any) {
           <View style={styles.letterPickerBox}>
             <Text style={styles.pickerTitle}>Chọn bài học</Text>
             <FlatList
-              data={LETTERS}
+              data={letterList}
               keyExtractor={(item) => item}
               numColumns={4}
               contentContainerStyle={{ alignItems: "center" }}
@@ -228,7 +302,7 @@ export default function WritingPracticeWeek1Detail({ navigation, route }: any) {
                       currentLetter === item && styles.letterTextActive,
                     ]}
                   >
-                    {LETTER_LABELS[item] || item}
+                    {labelMap[item] || item}
                   </Text>
                 </Pressable>
               )}

@@ -1,6 +1,15 @@
 import React, { useState } from 'react';
-import {View, Text, TextInput, TouchableOpacity, StyleSheet, Alert,} from 'react-native';
-import { SafeAreaView } from "react-native-safe-area-context";
+import {
+  View,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  StyleSheet,
+  Alert,
+  ActivityIndicator,
+} from 'react-native';
+import { SafeAreaView } from 'react-native-safe-area-context';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 import { API_ENDPOINTS } from '../../config/api'; // Import API_ENDPOINTS from the config file
 
@@ -29,8 +38,10 @@ const handleLogin = async () => {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
+        ten_dangnhap: ten_dang_nhap.trim(),
         username: ten_dang_nhap.trim(),
-        password: mat_khau.trim(),
+        mat_khau: mat_khau,
+        password: mat_khau,
       }),
     });
 
@@ -47,6 +58,13 @@ const handleLogin = async () => {
 
     // 3. Xử lý kết quả từ server trả về
     if (response.ok) {
+      // Lưu thông tin người dùng vào AsyncStorage để đồng bộ với Hồ sơ cá nhân (SettingsScreen)
+      if (data.user) {
+        try {
+          await AsyncStorage.setItem('USER_INFO', JSON.stringify(data.user));
+        } catch (_) {}
+      }
+
       // Lấy đúng họ tên trả về từ server
       const userFullName = data.user?.ho_ten || data.ho_ten || ten_dang_nhap.trim();
 
@@ -55,18 +73,11 @@ const handleLogin = async () => {
           text: 'OK',
           onPress: () =>
             navigation.replace('RoleSelection', {
-              ho_ten: userFullName || ten_dang_nhap.trim() || 'Chưa có tên', // Sử dụng họ tên từ server hoặc tên đăng nhập nếu không có
+              ho_ten: userFullName || ten_dang_nhap.trim() || 'Chưa có tên',
               user: data.user || null,
             }),
         },
       ]);
-
-//       console.log('=== PARSED DATA ===');
-// console.log(JSON.stringify(data, null, 2));
-
-// console.log('data.user?.ho_ten =', data.user?.ho_ten);
-// console.log('data.ho_ten =', data.ho_ten);
-
     } 
     
     else {
@@ -113,6 +124,7 @@ const handleLogin = async () => {
               value={mat_khau}
               onChangeText={setPassword}
               secureTextEntry={!showPassword}
+              autoCapitalize="none"
             />
             <TouchableOpacity
               style={styles.showPasswordButton}
@@ -131,8 +143,16 @@ const handleLogin = async () => {
           <Text style={styles.forgotText}>Quên mật khẩu?</Text>
         </TouchableOpacity>
 
-        <TouchableOpacity style={styles.loginButton} onPress={handleLogin}>
-          <Text style={styles.loginButtonText}>Đăng Nhập</Text>
+        <TouchableOpacity
+          style={[styles.loginButton, loading && { opacity: 0.7 }]}
+          onPress={handleLogin}
+          disabled={loading}
+        >
+          {loading ? (
+            <ActivityIndicator color="#FFFFFF" />
+          ) : (
+            <Text style={styles.loginButtonText}>Đăng Nhập</Text>
+          )}
         </TouchableOpacity>
 
         <Text style={styles.orText}>Hoặc tiếp tục với</Text>

@@ -20,6 +20,7 @@ import {
   fetchWithRegion,
   playAdminOrFallbackAudio,
   resolveAdminImageUri,
+  stopSharedAdminAudio,
 } from "../primaryMediaUtils";
 
 export interface AmThanhChuAmRow {
@@ -69,11 +70,21 @@ const LOCAL_AUDIO_FALLBACK: Record<string, any> = {
   kẻ: require("../../../../../text-to-speech/speech_ke_hoi.wav"),
   kệ: require("../../../../../text-to-speech/speech_ke_nang.wav"),
   "bí đỏ": require("../../../../../text-to-speech/speech_bi_do.wav"),
+  bi_do: require("../../../../../text-to-speech/speech_bi_do.wav"),
   "kì đà": require("../../../../../text-to-speech/speech_ki_da.wav"),
+  ki_da: require("../../../../../text-to-speech/speech_ki_da.wav"),
+  NVKD: require("../../../../../text-to-speech/speech_nam_ve_ki_da.wav"),
+  nvkd: require("../../../../../text-to-speech/speech_nam_ve_ki_da.wav"),
+  "nam vẽ kì đà.": require("../../../../../text-to-speech/speech_nam_ve_ki_da.wav"),
+  kdbokd: require("../../../../../text-to-speech/speech_kida_keda.wav"),
+  "kì đà bò kề đá.": require("../../../../../text-to-speech/speech_kida_keda.wav"),
   r: require("../../../../../text-to-speech/speech_r.wav"),
   ra: require("../../../../../text-to-speech/speech_ra.wav"),
   rạ: require("../../../../../text-to-speech/speech_ra_nang.wav"),
+  ra_nang: require("../../../../../text-to-speech/speech_ra_nang.wav"),
   rế: require("../../../../../text-to-speech/speech_re_sac.wav"),
+  resac: require("../../../../../text-to-speech/speech_re_sac.wav"),
+  re_sac: require("../../../../../text-to-speech/speech_re_sac.wav"),
   rẻ: require("../../../../../text-to-speech/speech_re_hoi.wav"),
   rẽ: require("../../../../../text-to-speech/speech_re_nga.wav"),
   rổ: require("../../../../../text-to-speech/speech_ro_hoi.wav"),
@@ -82,14 +93,18 @@ const LOCAL_AUDIO_FALLBACK: Record<string, any> = {
   sả: require("../../../../../text-to-speech/speech_sa_hoi.wav"),
   sẽ: require("../../../../../text-to-speech/speech_se_nga.wav"),
   sẻ: require("../../../../../text-to-speech/speech_se_hoi.wav"),
+  se_hoi: require("../../../../../text-to-speech/speech_se_hoi.wav"),
   sổ: require("../../../../../text-to-speech/speech_so_hoi.wav"),
   sò: require("../../../../../text-to-speech/speech_so_huyen.wav"),
   "rổ rá": require("../../../../../text-to-speech/speech_ro_ra.wav"),
+  "rỏ rá": require("../../../../../text-to-speech/speech_ro_ra.wav"),
   "cá rô": require("../../../../../text-to-speech/speech_ca_ro.wav"),
   "su su": require("../../../../../text-to-speech/speech_su_su.wav"),
   "chữ số": require("../../../../../text-to-speech/speech_chu_so.wav"),
   "ốc sò": require("../../../../../text-to-speech/speech_oc_so.wav"),
   "chim sẻ": require("../../../../../text-to-speech/speech_chim_se.wav"),
+  "bầy sẻ non ríu ra ríu rít bên mẹ.": require("../../../../../text-to-speech/speech_bay_se.wav"),
+  "chợ có gà ri, cá rô, su su. chợ có cả rổ rá.": require("../../../../../text-to-speech/speech_cho_roca.wav"),
 };
 
 const LOCAL_IMAGE_FALLBACK: Record<string, any> = {
@@ -99,6 +114,7 @@ const LOCAL_IMAGE_FALLBACK: Record<string, any> = {
   "bí đỏ": require("@/assets/images/bi_do.png"),
   "kì đà": require("@/assets/images/ki_da.png"),
   "rổ rá": require("@/assets/images/ro_ra.png"),
+  "rỏ rá": require("@/assets/images/ro_ra.png"),
   "cá rô": require("@/assets/images/ca_ro.png"),
   "su su": require("@/assets/images/su_su.png"),
   "chữ số": require("@/assets/images/chu_so.png"),
@@ -158,6 +174,7 @@ export default function DynamicLop1Phan1Lesson({
     cleanDbString(route?.params?.ten_bai_hoc) || defaultTenBaiHoc
   );
   const [items, setItems] = useState<ChuAmVanRow[]>([]);
+  const [failedWordImgs, setFailedWordImgs] = useState<Record<number, boolean>>({});
 
   useEffect(() => {
     const incomingName = route?.params?.ho_ten || route?.params?.name || params?.ho_ten;
@@ -187,6 +204,7 @@ export default function DynamicLop1Phan1Lesson({
         const chuList = await chuRes.json();
         if (Array.isArray(chuList)) {
           setItems(chuList);
+          setFailedWordImgs({});
         }
       }
     } catch (err) {
@@ -197,6 +215,9 @@ export default function DynamicLop1Phan1Lesson({
   useFocusEffect(
     useCallback(() => {
       loadLessonDetail();
+      return () => {
+        stopSharedAdminAudio();
+      };
     }, [loadLessonDetail])
   );
 
@@ -293,7 +314,9 @@ export default function DynamicLop1Phan1Lesson({
 
         {/* Hàng hình | bảng ghép âm | loa (nền trắng sạch giống y bản gốc) */}
         {wordItems.map((wordItem) => {
-          const adminImgUri = resolveAdminImageUri(wordItem.hinh_minh_hoa);
+          const adminImgUri = !failedWordImgs[wordItem.id]
+            ? resolveAdminImageUri(wordItem.hinh_minh_hoa)
+            : null;
           const cleanWord = (wordItem.noi_dung || "").trim();
           const localFallbackImg =
             LOCAL_IMAGE_FALLBACK[cleanWord] ||
@@ -315,6 +338,12 @@ export default function DynamicLop1Phan1Lesson({
                   source={{ uri: adminImgUri }}
                   style={styles.wordImage}
                   resizeMode="contain"
+                  onError={() =>
+                    setFailedWordImgs((prev) => ({
+                      ...prev,
+                      [wordItem.id]: true,
+                    }))
+                  }
                 />
               ) : cleanWord.toLowerCase() === "ba" && baiHocId === 1 ? (
                 <Text style={styles.bigNumber}>3</Text>
@@ -354,20 +383,44 @@ export default function DynamicLop1Phan1Lesson({
         {/* Câu luyện tập cuối bài */}
         {practiceSentences.length > 0 && (
           <View style={styles.practiceRowWrap}>
-            {practiceSentences.map((sent) => (
-              <Pressable
-                key={sent.id}
-                style={({ pressed }) => [
-                  styles.practiceBox,
-                  practiceSentences.length === 1 && { width: "100%" },
-                  pressed && styles.pressed,
-                ]}
-                onPress={() => handlePlayItemAudio(sent, "cau_luyen_tap")}
-              >
-                <Text style={styles.practiceText}>{sent.noi_dung}</Text>
-                <Text style={styles.speaker}>🔊</Text>
-              </Pressable>
-            ))}
+            {practiceSentences.map((sent) => {
+              const sentImgUri = !failedWordImgs[sent.id]
+                ? resolveAdminImageUri(sent.hinh_minh_hoa)
+                : null;
+              const isLongSentence =
+                (sent.noi_dung || "").trim().split(/\s+/).length > 3 ||
+                practiceSentences.length === 1;
+
+              return (
+                <Pressable
+                  key={sent.id}
+                  style={({ pressed }) => [
+                    styles.practiceBox,
+                    isLongSentence && { width: "100%" },
+                    pressed && styles.pressed,
+                  ]}
+                  onPress={() => handlePlayItemAudio(sent, "cau_luyen_tap")}
+                >
+                  {sentImgUri && (
+                    <Image
+                      source={{ uri: sentImgUri }}
+                      style={styles.sentenceThumb}
+                      resizeMode="contain"
+                      onError={() =>
+                        setFailedWordImgs((prev) => ({
+                          ...prev,
+                          [sent.id]: true,
+                        }))
+                      }
+                    />
+                  )}
+                  <Text style={[styles.practiceText, { flex: 1, marginRight: 8 }]}>
+                    {(sent.noi_dung || "").trim()}
+                  </Text>
+                  <Text style={styles.speaker}>🔊</Text>
+                </Pressable>
+              );
+            })}
           </View>
         )}
 
@@ -571,5 +624,11 @@ const styles = StyleSheet.create({
     fontSize: 20,
     fontWeight: "600",
     color: "#1E3A8A",
+  },
+  sentenceThumb: {
+    width: 64,
+    height: 64,
+    marginRight: 12,
+    borderRadius: 8,
   },
 });
