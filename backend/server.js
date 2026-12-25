@@ -739,8 +739,483 @@ app.get('/api/yeu-cau-ocr', (req, res) => {
 });
 
 // ============================================================
+// BỘ TIỀN XỬ LÝ ẢNH VỞ Ô LY & TÁCH VÙNG ĐOẠN VĂN CHO BÀI DÀI (LỚP 3)
+// - Giữ độ phân giải cạnh dài chuẩn 1500px–2000px
+// - Tăng nhẹ độ tương phản (contrast) để tách nét mực khỏi lưới ô ly dày/tối màu
+// - Tách ảnh theo thung lũng dòng/đoạn văn cho bài viết dài từ 2 đoạn trở lên
+// ============================================================
+let jpegJsLib = null;
+try {
+  jpegJsLib = require('jpeg-js');
+} catch (_) {
+  try {
+    jpegJsLib = require('../node_modules/jpeg-js');
+  } catch (__) {}
+}
+
+let pngJsLib = null;
+try {
+  pngJsLib = require('pngjs').PNG;
+} catch (_) {
+  try {
+    pngJsLib = require('../node_modules/pngjs').PNG;
+  } catch (__) {}
+}
+
+function decodeImageBufferToRgba(buffer, mimeType) {
+  if (!buffer || buffer.length < 64) return null;
+  const isJpegMagic = buffer[0] === 0xff && buffer[1] === 0xd8;
+  const isPngMagic =
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47;
+
+  if ((isJpegMagic || /jpe?g/i.test(mimeType)) && jpegJsLib) {
+    try {
+      const decoded = jpegJsLib.decode(buffer, {
+        useTArray: true,
+        formatAsRGBA: true,
+        maxMemoryUsageInMB: 256,
+        maxResolutionInMP: 30,
+      });
+      if (decoded && decoded.width > 0 && decoded.height > 0 && decoded.data) {
+        return { width: decoded.width, height: decoded.height, data: decoded.data };
+      }
+    } catch (e) {
+      console.warn('⚠️ Không giải mã được JPEG để tiền xử lý:', e.message);
+    }
+  }
+
+  if ((isPngMagic || /png/i.test(mimeType)) && pngJsLib) {
+    try {
+      const png = pngJsLib.sync.read(buffer);
+      if (png && png.width > 0 && png.height > 0 && png.data) {
+        return {
+          width: png.width,
+          height: png.height,
+          data: new Uint8Array(png.data.buffer, png.data.byteOffset, png.data.byteLength),
+        };
+      }
+    } catch (e) {
+      console.warn('⚠️ Không giải mã được PNG để tiền xử lý:', e.message);
+    }
+  }
+
+  return null;
+}
+
+function resizeRgbaBilinear(src, dstW, dstH) {
+  const { width: srcW, height: srcH, data: srcData } = src;
+  if (srcW === dstW && srcH === dstH) {
+    return { width: srcW, height: srcH, data: new Uint8Array(srcData) };
+  }
+  const dstData = new Uint8Array(dstW * dstH * 4);
+  const xRatio = srcW / dstW;
+  const yRatio = srcH / dstH;
+
+  for (let y = 0; y < dstH; y++) {
+    const sy = Math.min(srcH - 1, Math.max(0, (y + 0.5) * yRatio - 0.5));
+    const y0 = Math.floor(sy);
+    const y1 = Math.min(srcH - 1, y0 + 1);
+    const wy = sy - y0;
+
+    for (let x = 0; x < dstW; x++) {
+      const sx = Math.min(srcW - 1, Math.max(0, (x + 0.5) * xRatio - 0.5));
+      const x0 = Math.floor(sx);
+      const x1 = Math.min(srcW - 1, x0 + 1);
+      const wx = sx - x0;
+
+      const i00 = (y0 * srcW + x0) * 4;
+      const i10 = (y0 * srcW + x1) * 4;
+      const i01 = (y1 * srcW + x0) * 4;
+      const i11 = (y1 * srcW + x1) * 4;
+      const outIdx = (y * dstW + x) * 4;
+
+      for (let c = 0; c < 3; c++) {
+        const top = srcData[i00 + c] * (1 - wx) + srcData[i10 + c] * wx;
+        const bot = srcData[i01 + c] * (1 - wx) + srcData[i11 + c] * wx;
+        dstData[outIdx + c] = Math.round(top * (1 - wy) + bot * wy);
+      }
+      dstData[outIdx + 3] = 255;
+    }
+  }
+  return { width: dstW, height: dstH, data: dstData };
+}
+
+// Tăng nhẹ độ tương phản để làm nổi nét mực viết tay khỏi lưới ô ly dày/tối màu mà vẫn giữ nguyên dấu thanh mảnh
+function enhanceNotebookContrastInPlace(img) {
+  const { width, height, data } = img;
+  const hist = new Uint32Array(256);
+  const xStart = Math.floor(width * 0.08);
+  const xEnd = Math.ceil(width * 0.92);
+  const yStart = Math.floor(height * 0.08);
+  const yEnd = Math.ceil(height * 0.92);
+  let sampleCount = 0;
+
+  for (let y = yStart; y < yEnd; y += 2) {
+    for (let x = xStart; x < xEnd; x += 2) {
+      const idx = (y * width + x) * 4;
+      const lum = Math.round(
+        0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2]
+      );
+      hist[Math.max(0, Math.min(255, lum))]++;
+      sampleCount++;
+    }
+  }
+
+  if (sampleCount < 100) return;
+
+  let acc = 0;
+  let pDark = 25;
+  let foundDark = false;
+  let p85 = 225;
+  for (let i = 0; i < 256; i++) {
+    acc += hist[i];
+    if (!foundDark && acc >= sampleCount * 0.005) {
+      pDark = i;
+      foundDark = true;
+    }
+    if (acc >= sampleCount * 0.85) {
+      p85 = i;
+      break;
+    }
+  }
+
+  const darkRef = Math.min(65, Math.max(8, pDark));
+  const whiteRef = Math.max(darkRef + 95, Math.max(185, p85));
+  const span = whiteRef - darkRef;
+
+  const lut = new Uint8Array(256);
+  for (let v = 0; v < 256; v++) {
+    const t = Math.max(0, Math.min(1, (v - darkRef) / span));
+    // Đẩy nhẹ vùng xám trung bình-sáng (lưới ô ly) về sáng hơn, đồng thời làm đậm vùng mực viết tay
+    const boosted = Math.max(0, Math.min(1, (t - 0.54) * 1.24 + 0.57));
+    lut[v] = Math.round(boosted * 255);
+  }
+
+  for (let i = 0; i < data.length; i += 4) {
+    data[i] = lut[data[i]];
+    data[i + 1] = lut[data[i + 1]];
+    data[i + 2] = lut[data[i + 2]];
+    data[i + 3] = 255;
+  }
+}
+
+function preprocessNotebookImageForOcr(cleanBase64, detectedMime) {
+  if (!jpegJsLib) {
+    return {
+      base64: cleanBase64,
+      mimeType: detectedMime,
+      rgbaImage: null,
+      preprocessed: false,
+    };
+  }
+
+  try {
+    const rawBuf = Buffer.from(cleanBase64, 'base64');
+    const decoded = decodeImageBufferToRgba(rawBuf, detectedMime);
+    if (!decoded) {
+      return {
+        base64: cleanBase64,
+        mimeType: detectedMime,
+        rgbaImage: null,
+        preprocessed: false,
+      };
+    }
+
+    // Đảm bảo cạnh dài nằm trong ngưỡng 1500px–2000px để chữ viết tay và dấu thanh sắc nét
+    const longEdge = Math.max(decoded.width, decoded.height);
+    let targetW = decoded.width;
+    let targetH = decoded.height;
+
+    if (longEdge < 1500) {
+      const scale = 1750 / longEdge;
+      targetW = Math.round(decoded.width * scale);
+      targetH = Math.round(decoded.height * scale);
+    } else if (longEdge > 2100) {
+      const scale = 1950 / longEdge;
+      targetW = Math.round(decoded.width * scale);
+      targetH = Math.round(decoded.height * scale);
+    }
+
+    const workingImg = resizeRgbaBilinear(decoded, targetW, targetH);
+    enhanceNotebookContrastInPlace(workingImg);
+
+    const encodedJpeg = jpegJsLib.encode(workingImg, 92);
+    return {
+      base64: Buffer.from(encodedJpeg.data).toString('base64'),
+      mimeType: 'image/jpeg',
+      rgbaImage: workingImg,
+      originalSize: { width: decoded.width, height: decoded.height },
+      processedSize: { width: workingImg.width, height: workingImg.height },
+      preprocessed: true,
+    };
+  } catch (err) {
+    console.warn('⚠️ Lỗi tiền xử lý ảnh OCR, dùng ảnh gốc:', err.message);
+    return {
+      base64: cleanBase64,
+      mimeType: detectedMime,
+      rgbaImage: null,
+      preprocessed: false,
+    };
+  }
+}
+
+// Tìm rãnh trống ngang giữa các đoạn văn/dòng chữ bằng gradient ngang (triệt tiêu đường kẻ ngang ô ly)
+function splitRgbaIntoParagraphRegions(rgbaImage, desiredRegions = 2) {
+  if (!rgbaImage || !jpegJsLib || desiredRegions < 2) return null;
+  const { width, height, data } = rgbaImage;
+  if (height < 520 || height / Math.max(1, width) < 0.48) return null;
+
+  const x0 = Math.floor(width * 0.11);
+  const x1 = Math.ceil(width * 0.89);
+  const rowEdge = new Float32Array(height);
+
+  for (let y = 0; y < height; y++) {
+    let energy = 0;
+    const rowOffset = y * width * 4;
+    for (let x = x0; x < x1 - 2; x += 2) {
+      const i1 = rowOffset + x * 4;
+      const i2 = rowOffset + (x + 2) * 4;
+      const l1 = 0.299 * data[i1] + 0.587 * data[i1 + 1] + 0.114 * data[i1 + 2];
+      const l2 = 0.299 * data[i2] + 0.587 * data[i2 + 1] + 0.114 * data[i2 + 2];
+      const diff = Math.abs(l1 - l2);
+      // Bỏ qua nhiễu nền giấy và đường kẻ ngang ô ly (diff rất nhỏ theo chiều ngang)
+      if (diff > 20 && (l1 < 195 || l2 < 195)) {
+        energy += diff;
+      }
+    }
+    rowEdge[y] = energy / Math.max(1, (x1 - x0) / 2);
+  }
+
+  // Làm mượt theo chiều dọc để tìm khoảng nghỉ giữa 2 đoạn / 2 dòng chữ
+  const win = Math.max(5, Math.round(height * 0.009));
+  const smooth = new Float32Array(height);
+  for (let y = 0; y < height; y++) {
+    let sum = 0;
+    let cnt = 0;
+    for (let dy = -win; dy <= win; dy++) {
+      const yy = y + dy;
+      if (yy >= 0 && yy < height) {
+        sum += rowEdge[yy];
+        cnt++;
+      }
+    }
+    smooth[y] = sum / Math.max(1, cnt);
+  }
+
+  const findBestValley = (minRatio, maxRatio) => {
+    const startY = Math.max(win * 2, Math.floor(height * minRatio));
+    const endY = Math.min(height - win * 2, Math.ceil(height * maxRatio));
+    const midY = (startY + endY) / 2;
+    let bestY = Math.round(midY);
+    let bestScore = Infinity;
+
+    for (let y = startY; y <= endY; y++) {
+      // Ưu tiên rãnh có mật độ nét chữ thấp nhất, cộng phạt rất nhẹ nếu quá xa tâm vùng tìm kiếm
+      const distPenalty = (Math.abs(y - midY) / Math.max(1, endY - startY)) * 1.15;
+      const score = smooth[y] + distPenalty;
+      if (score < bestScore) {
+        bestScore = score;
+        bestY = y;
+      }
+    }
+    return bestY;
+  };
+
+  const cutPoints =
+    desiredRegions >= 3
+      ? [findBestValley(0.24, 0.43), findBestValley(0.57, 0.76)]
+      : [findBestValley(0.32, 0.68)];
+
+  const overlapPx = Math.max(8, Math.round(height * 0.008));
+  const boundaries = [0, ...cutPoints, height];
+  const regions = [];
+
+  for (let r = 0; r < boundaries.length - 1; r++) {
+    const rawTop = boundaries[r];
+    const rawBot = boundaries[r + 1];
+    const cropY0 = r === 0 ? 0 : Math.max(0, rawTop - overlapPx);
+    const cropY1 =
+      r === boundaries.length - 2 ? height : Math.min(height, rawBot + overlapPx);
+    const cropH = cropY1 - cropY0;
+    if (cropH < 80) continue;
+
+    const sliceBytes = new Uint8Array(width * cropH * 4);
+    const byteStart = cropY0 * width * 4;
+    const byteEnd = cropY1 * width * 4;
+    sliceBytes.set(data.subarray(byteStart, byteEnd));
+
+    let sliceImg = { width, height: cropH, data: sliceBytes };
+    // Đảm bảo từng mảnh crop cũng giữ cạnh dài >= 1500px để model đọc rõ chữ nhỏ và dấu thanh
+    const sliceLongEdge = Math.max(sliceImg.width, sliceImg.height);
+    if (sliceLongEdge < 1500) {
+      const s = 1650 / sliceLongEdge;
+      sliceImg = resizeRgbaBilinear(
+        sliceImg,
+        Math.round(sliceImg.width * s),
+        Math.round(sliceImg.height * s)
+      );
+    }
+
+    const encoded = jpegJsLib.encode(sliceImg, 92);
+    regions.push({
+      regionIndex: r,
+      cropY0,
+      cropY1,
+      rawTop,
+      rawBot,
+      fullHeight: height,
+      mimeType: 'image/jpeg',
+      base64: Buffer.from(encoded.data).toString('base64'),
+    });
+  }
+
+  return regions.length >= 2 ? regions : null;
+}
+
+// Khôi phục dữ liệu từ chuỗi JSON bị cắt cụt (nếu model chạm trần token ở phần cuối mảng words)
+function parseOrRecoverOcrJson(rawJsonStr) {
+  try {
+    const parsed = JSON.parse(rawJsonStr);
+    if (parsed && typeof parsed.transcribed_text === 'string') {
+      return { parsed, recoveredFromTruncated: false };
+    }
+  } catch (_) {}
+
+  // Thử trích xuất chuỗi JSON nằm giữa cặp ngoặc nhọn ngoài cùng
+  const firstBrace = rawJsonStr.indexOf('{');
+  if (firstBrace >= 0) {
+    const candidate = rawJsonStr.slice(firstBrace);
+    try {
+      const parsed2 = JSON.parse(candidate);
+      if (parsed2 && typeof parsed2.transcribed_text === 'string') {
+        return { parsed: parsed2, recoveredFromTruncated: false };
+      }
+    } catch (_) {}
+  }
+
+  // Khôi phục khẩn cấp khi JSON bị cắt ngang ở giữa mảng words
+  const textMatch = rawJsonStr.match(
+    /"transcribed_text"\s*:\s*"((?:\\.|[^"\\])*)"/
+  );
+  let recoveredText = '';
+  if (textMatch && textMatch[1] !== undefined) {
+    try {
+      recoveredText = JSON.parse(`"${textMatch[1]}"`);
+    } catch (_) {
+      recoveredText = textMatch[1]
+        .replace(/\\n/g, '\n')
+        .replace(/\\r/g, '')
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, '\\');
+    }
+  } else {
+    // Trường hợp chuỗi transcribed_text đang viết dở chưa đóng dấu ngoặc kép
+    const openMatch = rawJsonStr.match(/"transcribed_text"\s*:\s*"((?:\\.|[^"\\])*)$/);
+    if (openMatch && openMatch[1]) {
+      recoveredText = openMatch[1]
+        .replace(/\\n/g, '\n')
+        .replace(/\\r/g, '')
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, '\\');
+    }
+  }
+
+  const recoveredWords = [];
+  const wordsKeyIdx = rawJsonStr.indexOf('"words"');
+  if (wordsKeyIdx >= 0) {
+    const arrStart = rawJsonStr.indexOf('[', wordsKeyIdx);
+    if (arrStart >= 0) {
+      let depth = 0;
+      let objStart = -1;
+      let inStr = false;
+      let esc = false;
+      for (let i = arrStart + 1; i < rawJsonStr.length; i++) {
+        const ch = rawJsonStr[i];
+        if (esc) {
+          esc = false;
+          continue;
+        }
+        if (ch === '\\' && inStr) {
+          esc = true;
+          continue;
+        }
+        if (ch === '"') {
+          inStr = !inStr;
+          continue;
+        }
+        if (inStr) continue;
+        if (ch === '{') {
+          if (depth === 0) objStart = i;
+          depth++;
+        } else if (ch === '}') {
+          depth--;
+          if (depth === 0 && objStart >= 0) {
+            const objSlice = rawJsonStr.slice(objStart, i + 1);
+            try {
+              const wObj = JSON.parse(objSlice);
+              if (wObj && typeof wObj.student_word === 'string') {
+                recoveredWords.push(wObj);
+              }
+            } catch (_) {}
+            objStart = -1;
+          }
+        }
+      }
+    }
+  }
+
+  if (!recoveredText && recoveredWords.length > 0) {
+    recoveredText = recoveredWords.map((w) => w.student_word).join(' ');
+  }
+
+  if (recoveredText) {
+    return {
+      parsed: {
+        transcribed_text: recoveredText,
+        confidence: 0.9,
+        words: recoveredWords,
+      },
+      recoveredFromTruncated: true,
+    };
+  }
+
+  return { parsed: null, recoveredFromTruncated: false };
+}
+
+function normalizeLineForOverlapCheck(line) {
+  return String(line || '')
+    .normalize('NFC')
+    .toLowerCase()
+    .replace(/[.,!?;:"'“”‘’()«»\-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function areBoundaryLinesDuplicate(lineA, lineB) {
+  const a = normalizeLineForOverlapCheck(lineA);
+  const b = normalizeLineForOverlapCheck(lineB);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const aWords = a.split(' ').filter(Boolean);
+  const bWords = b.split(' ').filter(Boolean);
+  if (aWords.length < 2 || bWords.length < 2) return false;
+  if (a.includes(b) || b.includes(a)) {
+    const minLen = Math.min(aWords.length, bWords.length);
+    const maxLen = Math.max(aWords.length, bWords.length);
+    if (minLen / maxLen >= 0.7) return true;
+  }
+  const setB = new Set(bWords);
+  const common = aWords.filter((w) => setB.has(w)).length;
+  return common / Math.max(aWords.length, bWords.length) >= 0.75;
+}
+
+// ============================================================
 // API NHẬN DẠNG CHỮ VIẾT TAY TIẾNG VIỆT TỪ ẢNH VỞ Ô LY (GEMINI VISION OCR)
 // Chế độ soi kỹ từng nét chữ, phụ âm đầu, vần, dấu thanh & vị trí đặt dấu thanh
+// Tối ưu xử lý nhiễu lưới ô ly đậm, chữ gạch xóa/tô đen, vòng khoanh tròn & bài dài Lớp 3
 // ============================================================
 app.post('/api/ocr-chinh-ta-hs', async (req, res) => {
   const {
@@ -748,6 +1223,8 @@ app.post('/api/ocr-chinh-ta-hs', async (req, res) => {
     mime_type = 'image/jpeg',
     target_text = '',
     careful_mode = true,
+    lop_id = null,
+    split_long_page = null,
   } = req.body || {};
 
   if (!image_base64 || typeof image_base64 !== 'string') {
@@ -771,47 +1248,75 @@ app.post('/api/ocr-chinh-ta-hs', async (req, res) => {
     mime_type ||
     'image/jpeg';
 
-  const systemInstructionText = [
-    'Bạn là chuyên gia chấm chính tả Tiếng Việt tiểu học cực kỳ khắt khe, soi từng nét bút trên vở ô ly.',
-    'QUY TẮC SỐNG CÒN (TUYỆT ĐỐI TUÂN THỦ):',
-    '1. CẤM TỰ ĐỘNG SỬA LỖI CHÍNH TẢ THEO NGỮ CẢNH! Học sinh viết sai chữ nào phải chép lại ĐÚNG Y NGUYÊN chữ viết sai đó.',
-    '2. Phải phóng to và soi thật chậm từng chữ cái, từng nét bút:',
-    '   - Phụ âm đầu rất hay viết sai: "ch" với "tr" (VD học sinh viết "chuyện tranh" thay vì "truyện tranh" -> PHẢI ghi đúng "chuyện"), "s" với "x", "d"/"gi"/"r", "l"/"n", "c"/"k"/"q", "g"/"gh", "ng"/"ngh".',
-    '   - Dấu mũ và móc nguyên âm: a/ă/â, e/ê, o/ô/ơ, u/ư, d/đ.',
-    '   - Dấu thanh điệu (sắc, huyền, hỏi, ngã, nặng) VÀ VỊ TRÍ ĐẶT DẤU THANH! Ví dụ chữ chuẩn là "nữa" (dấu ngã nằm trên chữ ư), nếu học sinh đặt dấu ngã lệch sang chữ "a" thành "nưã" (chữ ư không có dấu thanh, dấu ~ nằm trên a) hoặc viết "nửa" / "nưa" -> BẮT BUỘC ghi nguyên văn "nưã" (hoặc "nửa"/"nưa") và báo lỗi sai vị trí dấu thanh / sai dấu thanh!',
-    '   - Chữ viết hoa đầu câu / tên riêng (VD viết thường "nam" thay vì "Nam") và dấu câu (chấm, phẩy).',
-    '3. Thực hiện 2 bước độc lập:',
-    '   - Bước 1: Đọc độc lập từng từ trên ảnh vở viết tay từ trái sang phải, từ dòng trên xuống dòng dưới (kèm tọa độ khung bao bbox [ymin, xmin, ymax, xmax] theo thang 0..1000 của vùng chữ viết tay trong ảnh).',
-    target_text
-      ? `   - Bước 2: Sau khi đã chép nguyên văn chữ học sinh viết, đối chiếu từng từ với đề bài chuẩn:\n"""\n${target_text}\n"""`
-      : '   - Bước 2: Kiểm tra chính tả Tiếng Việt chuẩn cho từng từ vừa đọc được.',
-    '4. Trả về DUY NHẤT một chuỗi JSON hợp lệ theo cấu trúc sau (không thêm markdown):',
-    JSON.stringify({
-      transcribed_text: 'Văn bản nguyên gốc học sinh thực sự viết trên vở (giữ nguyên mọi lỗi sai và xuống dòng)',
-      confidence: 0.96,
-      words: [
-        {
-          line_index: 0,
-          word_index: 0,
-          student_word: 'chữ học sinh viết (giữ nguyên dấu câu dính kèm nếu có)',
-          expected_word: 'chữ chuẩn tương ứng',
-          is_correct: false,
-          error_type: 'sai_phu_am_dau | sai_vi_tri_dau | sai_dau_thanh | sai_van | sai_viet_hoa | sai_dau_cau | thieu_tu | thua_tu | null',
-          detail: 'Giải thích thật kỹ từng chữ cái/dấu thanh bị viết sai bằng tiếng Việt dễ hiểu cho học sinh tiểu học',
-          bbox: { ymin: 300, xmin: 500, ymax: 450, xmax: 680 },
-        },
-      ],
-    }),
-  ].join('\n');
+  // Bước 1: Tiền xử lý ảnh giữ độ phân giải 1500px–2000px & tăng tương phản tách mực khỏi lưới ô ly
+  const prep = preprocessNotebookImageForOcr(cleanBase64, detectedMime);
+  const effectiveBase64 = prep.base64;
+  const effectiveMime = prep.mimeType;
 
-  const buildPayload = (useThinking) => {
+  const targetParagraphs = String(target_text || '')
+    .trim()
+    .split(/\r?\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const targetWordCount = String(target_text || '')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean).length;
+  const numericLop = Number(lop_id) || 0;
+
+  // Tự động kích hoạt tách vùng đoạn văn với bài Lớp 3 hoặc bài dài từ 2 đoạn lớn trở lên (>= 40 từ)
+  const shouldUseRegionSplit =
+    split_long_page === true ||
+    (split_long_page !== false &&
+      (numericLop >= 3 || targetParagraphs.length >= 2 || targetWordCount >= 40));
+
+  const buildOcrPrompt = (regionHintText = '') =>
+    [
+      'Trích xuất toàn bộ nội dung chữ viết tay tiếng Việt trong ảnh từ trên xuống dưới, bao gồm tất cả các đoạn văn. Bỏ qua các từ bị gạch xóa, nét khoanh tròn và ký hiệu ở lề. Giữ nguyên lỗi chính tả của người viết, không tự ý sửa từ.',
+      regionHintText,
+      'QUY TẮC BẮT BUỘC KHI ĐỌC VỞ Ô LY HỌC SINH:',
+      '1. ĐỌC ĐẦY ĐỦ TẤT CẢ CÁC ĐOẠN VĂN TỪ ĐỈNH ẢNH ĐẾN SÁT MÉP DƯỚI CÙNG:',
+      '   - Tuyệt đối KHÔNG dừng lại sau đoạn 1 kể cả khi cuối đoạn 1 có vòng khoanh tròn quanh chữ (ví dụ khoanh tròn chữ "vui vẻ."), dấu đánh dấu của giáo viên, dòng trống chuyển đoạn hay nét vẽ/ký hiệu ở lề trái/phải.',
+      '   - Bỏ qua lưới kẻ ô ly đậm màu nền; tập trung đọc hết mọi dòng chữ viết tay cho tới sát mép dưới ảnh.',
+      '2. BỎ QUA CHỮ GẠCH XÓA, VẾT BÔI ĐEN VÀ NÉT THỪA:',
+      '   - Mọi từ hoặc cụm từ đã bị gạch ngang, gạch chéo, gạch đè nhiều nét hoặc tô/bôi đen xóa bỏ PHẢI BỎ QUA HOÀN TOÀN (không đưa vào transcribed_text và không đưa vào mảng words).',
+      '   - Bỏ qua vòng khoanh tròn, nét vẽ thừa và ký hiệu ở lề vở.',
+      '3. XỬ LÝ DÒNG CHỮ SÁT MÉP HOẶC BỊ CẮT KHUYẾT Ở MÉP ẢNH:',
+      '   - Nếu dòng cuối cùng ở sát mép dưới ảnh bị cắt khuyết phần sau (ví dụ "chạy lon..."), vẫn PHẢI trích xuất đầy đủ các chữ còn nhìn thấy được trên dòng đó; không bỏ sót dòng cuối và tuyệt đối KHÔNG tự bịa thêm từ không xuất hiện trong ảnh.',
+      '4. GIỮ NGUYÊN 100% LỖI CHÍNH TẢ THỰC TẾ CỦA HỌC SINH (CẤM TỰ ĐỘNG SỬA TỪ):',
+      '   - Học sinh viết sai chữ nào phải chép lại ĐÚNG Y NGUYÊN chữ viết sai đó theo từng nét bút:',
+      '     + Phụ âm đầu dễ lẫn: "ch"/"tr", "s"/"x", "d"/"gi"/"r", "l"/"n", "c"/"k"/"q", "g"/"gh", "ng"/"ngh".',
+      '     + Dấu mũ/móc nguyên âm: a/ă/â, e/ê, o/ô/ơ, u/ư, d/đ.',
+      '     + Dấu thanh điệu (sắc, huyền, hỏi, ngã, nặng) VÀ VỊ TRÍ ĐẶT DẤU THANH (ví dụ viết lệch dấu thành "nưã" thay vì "nữa", hoặc thiếu dấu -> ghi đúng chữ thực tế trên giấy).',
+      '     + Giữ nguyên chữ viết hoa/viết thường và dấu câu thực tế học sinh viết.',
+      '5. Trả về DUY NHẤT một chuỗi JSON hợp lệ theo đúng cấu trúc sau (không bọc markdown ```json):',
+      JSON.stringify({
+        transcribed_text:
+          'Toàn bộ văn bản chữ viết tay đọc được từ trên xuống dưới (giữ nguyên xuống dòng, mọi lỗi chính tả, bỏ qua chữ bị gạch xóa)',
+        confidence: 0.96,
+        words: [
+          {
+            line_index: 0,
+            word_index: 0,
+            student_word: 'từ học sinh thực sự viết (kèm dấu câu sát sau nếu có)',
+            bbox: { ymin: 120, xmin: 150, ymax: 185, xmax: 260 },
+          },
+        ],
+      }),
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+  const buildPayload = (imgBase64, imgMime, promptText, useThinking) => {
+    // Đặt maxOutputTokens cao (8192 >= 2048) để bài viết dài 2–3 đoạn Lớp 3 kèm tọa độ bbox không bao giờ bị cắt cụt JSON
     const generationConfig = {
       responseMimeType: 'application/json',
       temperature: 0,
+      maxOutputTokens: 8192,
     };
     if (useThinking) {
       generationConfig.thinkingConfig = {
-        thinkingBudget: careful_mode ? 2048 : 512,
+        thinkingBudget: careful_mode ? 1024 : 512,
       };
     }
     return {
@@ -821,11 +1326,11 @@ app.post('/api/ocr-chinh-ta-hs', async (req, res) => {
           parts: [
             {
               inlineData: {
-                mimeType: detectedMime,
-                data: cleanBase64,
+                mimeType: imgMime,
+                data: imgBase64,
               },
             },
-            { text: systemInstructionText },
+            { text: promptText },
           ],
         },
       ],
@@ -867,64 +1372,310 @@ app.post('/api/ocr-chinh-ta-hs', async (req, res) => {
         },
       ];
 
-  let lastErrorMsg = 'Không thể kết nối dịch vụ AI OCR.';
-  for (const ep of candidateEndpoints) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 45000);
-    try {
-      const response = await fetch(ep.url, {
-        method: 'POST',
-        headers: ep.headers,
-        body: JSON.stringify(buildPayload(ep.thinking)),
-        signal: ctrl.signal,
-      });
-      clearTimeout(timer);
+  const rawDebugLogs = [];
 
-      const rawText = await response.text();
-      if (!response.ok) {
-        lastErrorMsg = `HTTP ${response.status}: ${rawText.slice(0, 300)}`;
-        continue;
-      }
+  const callGeminiOcrSingleImage = async (imgBase64, imgMime, regionLabel, regionHint = '') => {
+    const promptText = buildOcrPrompt(regionHint);
+    let errMsg = 'Không thể kết nối dịch vụ AI OCR.';
 
-      const jsonResp = JSON.parse(rawText);
-      const parts = jsonResp?.candidates?.[0]?.content?.parts || [];
-      const textPart =
-        parts.find((p) => typeof p?.text === 'string' && !p.thought && p.text.trim().startsWith('{')) ||
-        parts.find((p) => typeof p?.text === 'string' && !p.thought) ||
-        parts[parts.length - 1];
-
-      let rawJsonStr = String(textPart?.text || '').trim();
-      rawJsonStr = rawJsonStr.replace(/^```json\s*/i, '').replace(/```\s*$/i, '').trim();
-
-      const parsed = JSON.parse(rawJsonStr);
-      if (parsed && typeof parsed.transcribed_text === 'string') {
-        return res.json({
-          success: true,
-          transcribed_text: parsed.transcribed_text,
-          confidence: Number(parsed.confidence || 0.95),
-          words: Array.isArray(parsed.words) ? parsed.words : [],
-          provider: 'gemini_vision',
+    for (const ep of candidateEndpoints) {
+      // Timeout tối thiểu 60 giây (>= 30s) cho trang vở viết dài nhiều đoạn
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 60000);
+      try {
+        const response = await fetch(ep.url, {
+          method: 'POST',
+          headers: ep.headers,
+          body: JSON.stringify(buildPayload(imgBase64, imgMime, promptText, ep.thinking)),
+          signal: ctrl.signal,
         });
+        clearTimeout(timer);
+
+        const rawHttpBody = await response.text();
+        if (!response.ok) {
+          console.warn(
+            `⚠️ [OCR HTTP ${response.status} | ${regionLabel}]:`,
+            rawHttpBody.slice(0, 400)
+          );
+          errMsg = `HTTP ${response.status}: ${rawHttpBody.slice(0, 300)}`;
+          continue;
+        }
+
+        const jsonResp = JSON.parse(rawHttpBody);
+        const candidate = jsonResp?.candidates?.[0] || {};
+        const finishReason = candidate?.finishReason || 'UNKNOWN';
+        const parts = candidate?.content?.parts || [];
+        const textPart =
+          parts.find((p) => typeof p?.text === 'string' && !p.thought && p.text.trim().startsWith('{')) ||
+          parts.find((p) => typeof p?.text === 'string' && !p.thought) ||
+          parts[parts.length - 1];
+
+        const rawModelResponseText = String(textPart?.text || '');
+
+        // IN THẲNG CHUỖI GỐC response.text TRƯỚC KHI PARSE JSON ĐỂ KIỂM TRA TRỰC TIẾP
+        console.log(
+          `\n📜 [OCR RAW response.text | ${regionLabel} | finishReason=${finishReason} | chars=${rawModelResponseText.length}]:\n${rawModelResponseText}\n`
+        );
+        rawDebugLogs.push({
+          region: regionLabel,
+          finish_reason: finishReason,
+          raw_length: rawModelResponseText.length,
+          raw_text: rawModelResponseText,
+        });
+
+        let rawJsonStr = rawModelResponseText
+          .trim()
+          .replace(/^```json\s*/i, '')
+          .replace(/^```\s*/i, '')
+          .replace(/```\s*$/i, '')
+          .trim();
+
+        const { parsed, recoveredFromTruncated } = parseOrRecoverOcrJson(rawJsonStr);
+        if (parsed && typeof parsed.transcribed_text === 'string') {
+          if (recoveredFromTruncated) {
+            console.warn(
+              `⚠️ [OCR ${regionLabel}] JSON bị cắt cụt (finishReason=${finishReason}), đã khôi phục thành công văn bản (${parsed.transcribed_text.length} ký tự, ${(parsed.words || []).length} từ).`
+            );
+          }
+          return {
+            ok: true,
+            transcribed_text: parsed.transcribed_text,
+            confidence: Number(parsed.confidence || 0.95),
+            words: Array.isArray(parsed.words) ? parsed.words : [],
+            finishReason,
+            recoveredFromTruncated,
+            rawText: rawModelResponseText,
+          };
+        }
+
+        errMsg = `Phản hồi AI OCR chưa đúng định dạng JSON (finishReason=${finishReason}).`;
+      } catch (err) {
+        clearTimeout(timer);
+        errMsg =
+          err?.name === 'AbortError'
+            ? 'Yêu cầu AI OCR quá thời gian chờ (timeout 60s).'
+            : err?.message || String(err);
+        console.warn(`⚠️ [OCR Exception | ${regionLabel}]:`, errMsg);
       }
-      lastErrorMsg = 'Phản hồi AI OCR chưa đúng định dạng JSON.';
-    } catch (err) {
-      clearTimeout(timer);
-      lastErrorMsg = err?.message || String(err);
+    }
+
+    return { ok: false, error: errMsg };
+  };
+
+  // Hàm chạy OCR tách mảnh theo từng vùng đoạn văn rồi ghép văn bản + quy đổi tọa độ bbox về ảnh gốc
+  const runMultiRegionSplitOcr = async (rgbaImage) => {
+    const desiredCount =
+      targetParagraphs.length >= 3 && rgbaImage.height / Math.max(1, rgbaImage.width) > 1.55
+        ? 3
+        : 2;
+    const regions = splitRgbaIntoParagraphRegions(rgbaImage, desiredCount);
+    if (!regions || regions.length < 2) return null;
+
+    console.log(
+      `✂️ [OCR SPLIT MODE | lop_id=${numericLop || 'auto'}] Tách ảnh (${rgbaImage.width}x${rgbaImage.height}) thành ${regions.length} vùng đoạn văn:`,
+      regions.map((r) => `Vùng ${r.regionIndex + 1}: y=${r.cropY0}..${r.cropY1}`).join(' | ')
+    );
+
+    const regionResults = await Promise.all(
+      regions.map((reg, idx) =>
+        callGeminiOcrSingleImage(
+          reg.base64,
+          reg.mimeType,
+          `region_${idx + 1}_of_${regions.length}`,
+          `Lưu ý: Đây là PHẦN ${idx + 1}/${regions.length} (cắt theo chiều dọc từ trang vở viết tay). Hãy đọc sạch toàn bộ mọi dòng chữ viết tay xuất hiện trong phần ảnh này, bao gồm cả dòng sát mép trên hoặc sát mép dưới ảnh.`
+        )
+      )
+    );
+
+    if (!regionResults.every((r) => r && r.ok)) {
+      return null;
+    }
+
+    const mergedLines = [];
+    const mergedWords = [];
+    let confSum = 0;
+    let confCnt = 0;
+
+    regionResults.forEach((resItem, idx) => {
+      const reg = regions[idx];
+      const cropSpan = Math.max(1, reg.cropY1 - reg.cropY0);
+      const rawLines = String(resItem.transcribed_text || '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+
+      if (rawLines.length === 0) return;
+
+      // Kiểm tra chống trùng dòng ở mép chồng lấn nhỏ giữa 2 mảnh cắt liền nhau
+      let skipFirstLine = false;
+      if (
+        mergedLines.length > 0 &&
+        rawLines.length > 0 &&
+        areBoundaryLinesDuplicate(mergedLines[mergedLines.length - 1], rawLines[0])
+      ) {
+        skipFirstLine = true;
+      }
+
+      const lineIndexOffset = mergedLines.length;
+      const linesToAdd = skipFirstLine ? rawLines.slice(1) : rawLines;
+      linesToAdd.forEach((ln) => mergedLines.push(ln));
+
+      // Quy đổi tọa độ bbox [0..1000] của từng vùng crop về hệ tọa độ [0..1000] trên toàn trang ảnh gốc
+      const seamCutNorm = (reg.rawTop / reg.fullHeight) * 1000;
+      (resItem.words || []).forEach((w) => {
+        const localLineIdx = Number(w?.line_index ?? 0);
+        if (skipFirstLine && localLineIdx === 0) {
+          return;
+        }
+
+        let remappedBbox = null;
+        const b = w?.bbox;
+        if (
+          b &&
+          typeof b.ymin === 'number' &&
+          typeof b.xmin === 'number' &&
+          typeof b.ymax === 'number' &&
+          typeof b.xmax === 'number'
+        ) {
+          const fullYmin = Math.round(
+            ((reg.cropY0 + (b.ymin / 1000) * cropSpan) / reg.fullHeight) * 1000
+          );
+          const fullYmax = Math.round(
+            ((reg.cropY0 + (b.ymax / 1000) * cropSpan) / reg.fullHeight) * 1000
+          );
+          const yMid = (fullYmin + fullYmax) / 2;
+
+          // Nếu từ này nằm hẳn phía trên đường cắt ranh giới (thuộc vùng overlap của mảnh trước đã đọc) thì bỏ qua để tránh đúp từ
+          if (idx > 0 && skipFirstLine && yMid < seamCutNorm - 4) {
+            return;
+          }
+
+          remappedBbox = {
+            ymin: Math.max(0, Math.min(1000, fullYmin)),
+            xmin: Math.max(0, Math.min(1000, Math.round(b.xmin))),
+            ymax: Math.max(0, Math.min(1000, fullYmax)),
+            xmax: Math.max(0, Math.min(1000, Math.round(b.xmax))),
+          };
+        }
+
+        const adjustedLineIdx = Math.max(
+          0,
+          lineIndexOffset + (skipFirstLine ? Math.max(0, localLineIdx - 1) : localLineIdx)
+        );
+
+        mergedWords.push({
+          ...w,
+          line_index: adjustedLineIdx,
+          bbox: remappedBbox,
+        });
+      });
+
+      confSum += Number(resItem.confidence || 0.95);
+      confCnt += 1;
+    });
+
+    const combinedText = mergedLines.join('\n').trim();
+    if (!combinedText) return null;
+
+    return {
+      transcribed_text: combinedText,
+      confidence: confCnt > 0 ? Math.round((confSum / confCnt) * 100) / 100 : 0.95,
+      words: mergedWords,
+      regionCount: regions.length,
+    };
+  };
+
+  let lastErrorMsg = 'Không thể kết nối dịch vụ AI OCR.';
+
+  // Chiến lược 1: Với bài Lớp 3 hoặc trang viết dài >= 2 đoạn lớn -> ưu tiên tách vùng văn bản để không bao giờ bỏ sót đoạn 2
+  if (shouldUseRegionSplit && prep.rgbaImage) {
+    const splitOut = await runMultiRegionSplitOcr(prep.rgbaImage);
+    if (splitOut && splitOut.transcribed_text) {
+      return res.json({
+        success: true,
+        transcribed_text: splitOut.transcribed_text,
+        confidence: splitOut.confidence,
+        words: splitOut.words,
+        provider: 'gemini_vision_split_regions',
+        regions_used: splitOut.regionCount,
+        preprocessed_size: prep.processedSize || null,
+        raw_responses: rawDebugLogs,
+      });
     }
   }
+
+  // Chiến lược 2: Quét toàn trang với ảnh đã chuẩn hóa độ phân giải 1500–2000px & tăng tương phản
+  const singleOut = await callGeminiOcrSingleImage(
+    effectiveBase64,
+    effectiveMime,
+    'full_page'
+  );
+
+  if (singleOut.ok && typeof singleOut.transcribed_text === 'string') {
+    const recognizedWordCount = singleOut.transcribed_text
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean).length;
+
+    // Nếu quét 1 ảnh nguyên trang mà bị dừng sớm ở đoạn 1 (ít hơn 58% số chữ của bài dài >= 35 từ) hoặc bị MAX_TOKENS -> tự động chạy tách vùng để cứu đoạn 2!
+    const looksStoppedEarlyOnLongEssay =
+      !shouldUseRegionSplit &&
+      prep.rgbaImage &&
+      ((targetWordCount >= 35 && recognizedWordCount < targetWordCount * 0.58) ||
+        singleOut.finishReason === 'MAX_TOKENS' ||
+        singleOut.recoveredFromTruncated);
+
+    if (looksStoppedEarlyOnLongEssay) {
+      console.warn(
+        `⚠️ [OCR AUTO-SPLIT FALLBACK] Quét nguyên trang chỉ đọc được ${recognizedWordCount}/${targetWordCount} từ (finishReason=${singleOut.finishReason}). Chuyển sang tách vùng đoạn văn...`
+      );
+      const splitFallback = await runMultiRegionSplitOcr(prep.rgbaImage);
+      if (splitFallback && splitFallback.transcribed_text) {
+        const splitWordCount = splitFallback.transcribed_text
+          .trim()
+          .split(/\s+/)
+          .filter(Boolean).length;
+        if (splitWordCount > recognizedWordCount) {
+          return res.json({
+            success: true,
+            transcribed_text: splitFallback.transcribed_text,
+            confidence: splitFallback.confidence,
+            words: splitFallback.words,
+            provider: 'gemini_vision_auto_split_fallback',
+            regions_used: splitFallback.regionCount,
+            preprocessed_size: prep.processedSize || null,
+            raw_responses: rawDebugLogs,
+          });
+        }
+      }
+    }
+
+    return res.json({
+      success: true,
+      transcribed_text: singleOut.transcribed_text,
+      confidence: singleOut.confidence,
+      words: singleOut.words,
+      provider: 'gemini_vision',
+      regions_used: 1,
+      preprocessed_size: prep.processedSize || null,
+      raw_responses: rawDebugLogs,
+    });
+  }
+
+  lastErrorMsg = singleOut.error || lastErrorMsg;
 
   // Dự phòng miễn phí qua OCR.space Engine 2 (hỗ trợ chữ viết tay & dấu tiếng Việt) khi GEMINI_API_KEY chưa bật API (403)
   try {
     const ocrSpaceKey = (process.env.OCR_SPACE_API_KEY || 'helloworld').trim();
     const formBody = new URLSearchParams();
     formBody.append('apikey', ocrSpaceKey);
-    formBody.append('base64Image', `data:${detectedMime};base64,${cleanBase64}`);
+    formBody.append('base64Image', `data:${effectiveMime};base64,${effectiveBase64}`);
     formBody.append('OCREngine', '2');
     formBody.append('scale', 'true');
     formBody.append('isOverlayRequired', 'true');
 
     const ctrl2 = new AbortController();
-    const timer2 = setTimeout(() => ctrl2.abort(), 25000);
+    const timer2 = setTimeout(() => ctrl2.abort(), 35000);
     const ocrResp = await fetch('https://api.ocr.space/parse/image', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -933,8 +1684,14 @@ app.post('/api/ocr-chinh-ta-hs', async (req, res) => {
     });
     clearTimeout(timer2);
 
+    const ocrRawBody = await ocrResp.text();
+    console.log(
+      `📜 [OCR.space Fallback RAW response.text | status=${ocrResp.status}]:`,
+      ocrRawBody.slice(0, 600)
+    );
+
     if (ocrResp.ok) {
-      const ocrJson = await ocrResp.json();
+      const ocrJson = JSON.parse(ocrRawBody);
       const parsedRes = ocrJson?.ParsedResults?.[0];
       const extractedText = String(parsedRes?.ParsedText || '').trim();
       if (extractedText) {

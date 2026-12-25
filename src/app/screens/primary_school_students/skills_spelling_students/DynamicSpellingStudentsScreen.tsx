@@ -465,6 +465,7 @@ export default function DynamicSpellingStudentsScreen({
   navigation,
   route,
   defaultLopId = 1,
+  multiRegionOcrDefault = false,
 }: any) {
   const params = useLocalSearchParams<{
     ho_ten?: string;
@@ -869,6 +870,10 @@ export default function DynamicSpellingStudentsScreen({
   // CHẾ ĐỘ DÒ TỪNG CHỮ THẬT CHẬM VÀ KỸ CÀNG
   const [slowCarefulMode, setSlowCarefulMode] = useState<boolean>(true);
   const [slowSpeedPreset, setSlowSpeedPreset] = useState<"slow" | "very_slow_voice">("slow");
+  // Chế độ tách vùng đoạn văn & khử nhiễu lưới ô ly cho bài viết dài từ 2 đoạn trở lên (mặc định bật cho Lớp 3)
+  const [splitLongPageMode, setSplitLongPageMode] = useState<boolean>(
+    Boolean(multiRegionOcrDefault || defaultLopId >= 3)
+  );
   const [isInspectingWords, setIsInspectingWords] = useState<boolean>(false);
   const [isInspectPaused, setIsInspectPaused] = useState<boolean>(false);
   const [inspectCurrentIdx, setInspectCurrentIdx] = useState<number>(-1);
@@ -1073,6 +1078,23 @@ export default function DynamicSpellingStudentsScreen({
     return `${m < 10 ? "0" + m : m}:${s < 10 ? "0" + s : s}`;
   };
 
+  useEffect(() => {
+    const targetParagraphCount = targetPrompt
+      .trim()
+      .split(/\r?\n+/)
+      .map((p) => p.trim())
+      .filter(Boolean).length;
+    const targetWordsLen = targetPrompt.trim().split(/\s+/).filter(Boolean).length;
+    setSplitLongPageMode(
+      Boolean(
+        multiRegionOcrDefault ||
+          currentLopId >= 3 ||
+          targetParagraphCount >= 2 ||
+          targetWordsLen >= 40
+      )
+    );
+  }, [currentLopId, multiRegionOcrDefault, targetPrompt]);
+
   const extractBase64FromUriFallback = async (uri: string): Promise<string | null> => {
     try {
       const resp = await fetch(uri);
@@ -1092,6 +1114,80 @@ export default function DynamicSpellingStudentsScreen({
     }
   };
 
+  // Chuẩn hóa ảnh trên Web: giữ cạnh dài 1500px–2000px & tăng nhẹ contrast tách nét mực khỏi lưới ô ly
+  // (Trên Android/iOS ảnh gốc quality=1 sẽ được Backend chuẩn hóa tương đương bằng jpeg-js)
+  const prepareHighResContrastImageOnWeb = async (
+    uri: string
+  ): Promise<{ base64: string; mime: string; width: number; height: number } | null> => {
+    if (
+      Platform.OS !== "web" ||
+      typeof window === "undefined" ||
+      typeof document === "undefined"
+    ) {
+      return null;
+    }
+    return await new Promise((resolve) => {
+      try {
+        const img = new window.Image();
+        img.crossOrigin = "anonymous";
+        img.onload = () => {
+          try {
+            const srcW = img.naturalWidth || img.width;
+            const srcH = img.naturalHeight || img.height;
+            if (!srcW || !srcH) {
+              resolve(null);
+              return;
+            }
+            const longEdge = Math.max(srcW, srcH);
+            let dstW = srcW;
+            let dstH = srcH;
+            if (longEdge < 1500) {
+              const scale = 1750 / longEdge;
+              dstW = Math.round(srcW * scale);
+              dstH = Math.round(srcH * scale);
+            } else if (longEdge > 2100) {
+              const scale = 1950 / longEdge;
+              dstW = Math.round(srcW * scale);
+              dstH = Math.round(srcH * scale);
+            }
+
+            const canvas = document.createElement("canvas");
+            canvas.width = dstW;
+            canvas.height = dstH;
+            const ctx = canvas.getContext("2d");
+            if (!ctx) {
+              resolve(null);
+              return;
+            }
+            ctx.fillStyle = "#FFFFFF";
+            ctx.fillRect(0, 0, dstW, dstH);
+            ctx.filter = "contrast(1.16) brightness(1.03)";
+            ctx.drawImage(img, 0, 0, dstW, dstH);
+
+            const dataUrl = canvas.toDataURL("image/jpeg", 0.92);
+            const b64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : "";
+            if (!b64) {
+              resolve(null);
+              return;
+            }
+            resolve({
+              base64: b64,
+              mime: "image/jpeg",
+              width: dstW,
+              height: dstH,
+            });
+          } catch {
+            resolve(null);
+          }
+        };
+        img.onerror = () => resolve(null);
+        img.src = uri;
+      } catch {
+        resolve(null);
+      }
+    });
+  };
+
   const applyNewCapturedAsset = async (
     asset: ImagePicker.ImagePickerAsset,
     labelStr: string
@@ -1105,19 +1201,33 @@ export default function DynamicSpellingStudentsScreen({
     setCapturedImageUri(photoUri);
     setHasCapturedImage(true);
     if (asset.width && asset.height && asset.height > 0) {
-      const ratio = Math.max(0.6, Math.min(3.5, asset.width / asset.height));
+      // Hỗ trợ cả ảnh trang vở dọc (portrait 9:16 ~ 0.45) không bị bóp méo tỷ lệ khung khoanh lỗi
+      const ratio = Math.max(0.35, Math.min(3.5, asset.width / asset.height));
       setCapturedImageAspect(ratio);
     } else {
       setCapturedImageAspect(1.75);
     }
 
-    const mime = asset.mimeType || "image/jpeg";
-    setCapturedImageMime(mime);
-
+    let mime = asset.mimeType || "image/jpeg";
     let b64 = asset.base64 || null;
+
+    if (photoUri && Platform.OS === "web") {
+      const enhancedWeb = await prepareHighResContrastImageOnWeb(photoUri);
+      if (enhancedWeb) {
+        b64 = enhancedWeb.base64;
+        mime = enhancedWeb.mime;
+        if (enhancedWeb.height > 0) {
+          setCapturedImageAspect(
+            Math.max(0.35, Math.min(3.5, enhancedWeb.width / enhancedWeb.height))
+          );
+        }
+      }
+    }
+
     if (!b64 && photoUri) {
       b64 = await extractBase64FromUriFallback(photoUri);
     }
+    setCapturedImageMime(mime);
     setCapturedImageBase64(b64);
 
     // Xóa văn bản bài cũ để bắt buộc nhận dạng OCR thật từ ảnh mới chụp
@@ -1140,10 +1250,11 @@ export default function DynamicSpellingStudentsScreen({
         return;
       }
 
+      // Giữ nguyên độ phân giải gốc (quality: 1) và tắt ép cắt khung vuông với bài dài Lớp 3 để không bị khuyết dòng cuối trang
       const result = await ImagePicker.launchCameraAsync({
         mediaTypes: ["images"],
-        allowsEditing: true,
-        quality: 0.85,
+        allowsEditing: currentLopId < 3,
+        quality: 1,
         base64: true,
       });
 
@@ -1184,10 +1295,11 @@ export default function DynamicSpellingStudentsScreen({
         return;
       }
 
+      // Giữ trọn trang vở gốc (allowsEditing: false, quality: 1) tránh bị crop cụt đoạn 2 hoặc giảm độ nét dưới 1500px
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ["images"],
-        allowsEditing: true,
-        quality: 0.85,
+        allowsEditing: false,
+        quality: 1,
         base64: true,
       });
 
@@ -1254,22 +1366,29 @@ export default function DynamicSpellingStudentsScreen({
       });
     }
 
-    // Lập chỉ mục tọa độ bbox từ Gemini Vision OCR cho từng từ học sinh viết
+    // Lập chỉ mục tọa độ bbox từ Gemini Vision OCR cho từng từ học sinh viết (tự động tiến con trỏ trên trang viết nhiều dòng Lớp 3)
     let flatAiCursor = 0;
     const findAiWordMeta = (lineIdx: number, sWordIdx: number, sWord: string) => {
       if (!aiWords || aiWords.length === 0) return null;
       const cleanTarget = splitTokenPunctuation(sWord).core.toLowerCase();
-      // Ưu tiên khớp cùng line_index & word_index gần nhất
-      const byLineAndWord = aiWords.find(
-        (w, idx) =>
-          idx >= Math.max(0, flatAiCursor - 2) &&
-          Number(w.line_index) === lineIdx &&
-          Math.abs(Number(w.word_index ?? sWordIdx) - sWordIdx) <= 1 &&
-          splitTokenPunctuation(w.student_word || "").core.toLowerCase() === cleanTarget
-      );
-      if (byLineAndWord) return byLineAndWord;
 
-      for (let k = flatAiCursor; k < Math.min(aiWords.length, flatAiCursor + 4); k++) {
+      // 1. Ưu tiên khớp cùng line_index & word_index gần vị trí con trỏ hiện tại và cập nhật luôn flatAiCursor
+      if (lineCountMatches) {
+        const byLineIdx = aiWords.findIndex(
+          (w, idx) =>
+            idx >= Math.max(0, flatAiCursor - 2) &&
+            Number(w.line_index) === lineIdx &&
+            Math.abs(Number(w.word_index ?? sWordIdx) - sWordIdx) <= 2 &&
+            splitTokenPunctuation(w.student_word || "").core.toLowerCase() === cleanTarget
+        );
+        if (byLineIdx >= 0) {
+          flatAiCursor = byLineIdx + 1;
+          return aiWords[byLineIdx];
+        }
+      }
+
+      // 2. Dò tuần tự theo thứ tự đọc từ trên xuống dưới (phù hợp trang vở dài 10–18 dòng)
+      for (let k = flatAiCursor; k < Math.min(aiWords.length, flatAiCursor + 8); k++) {
         const cand = aiWords[k];
         if (
           splitTokenPunctuation(cand?.student_word || "").core.toLowerCase() ===
@@ -1288,7 +1407,7 @@ export default function DynamicSpellingStudentsScreen({
     };
 
     let spellingDeduction = 0.0;
-    const totalLinesForFallback = Math.max(linePairs.length, 1);
+    const totalLinesForFallback = Math.max(linePairs.length, studentLines.length, 1);
 
     for (const lp of linePairs) {
       const aligned = alignWordSequences(lp.tWords, lp.sWords);
@@ -1303,11 +1422,11 @@ export default function DynamicSpellingStudentsScreen({
         let topRatio =
           totalLinesForFallback <= 1
             ? 0.34
-            : 0.18 + (lp.lineIdx / Math.max(totalLinesForFallback - 1, 1)) * 0.44;
+            : 0.14 + (lp.lineIdx / Math.max(totalLinesForFallback - 1, 1)) * 0.68;
         let leftRatio =
           0.08 + (pair.sIdx / Math.max(lp.sWords.length, 5)) * 0.76;
-        let widthRatio = 0.15;
-        let heightRatio = 0.22;
+        let widthRatio = 0.14;
+        let heightRatio = totalLinesForFallback >= 6 ? 0.075 : 0.18;
 
         const b = aiMeta?.bbox;
         if (
@@ -1319,17 +1438,17 @@ export default function DynamicSpellingStudentsScreen({
           b.xmax > b.xmin &&
           b.ymax > b.ymin
         ) {
-          const padX = 0.014;
-          const padY = 0.022;
-          leftRatio = Math.max(0.01, b.xmin / 1000 - padX);
-          topRatio = Math.max(0.01, b.ymin / 1000 - padY);
+          const padX = 0.01;
+          const padY = totalLinesForFallback >= 6 ? 0.008 : 0.018;
+          leftRatio = Math.max(0.005, b.xmin / 1000 - padX);
+          topRatio = Math.max(0.005, b.ymin / 1000 - padY);
           widthRatio = Math.min(
-            0.98 - leftRatio,
-            Math.max(0.07, (b.xmax - b.xmin) / 1000 + padX * 2)
+            0.99 - leftRatio,
+            Math.max(0.055, (b.xmax - b.xmin) / 1000 + padX * 2)
           );
           heightRatio = Math.min(
-            0.98 - topRatio,
-            Math.max(0.14, (b.ymax - b.ymin) / 1000 + padY * 2)
+            0.99 - topRatio,
+            Math.max(0.045, (b.ymax - b.ymin) / 1000 + padY * 2)
           );
         }
 
@@ -1544,23 +1663,55 @@ export default function DynamicSpellingStudentsScreen({
     }
 
     setIsOcrLoading(true);
+    // Tăng timeout request OCR lên 65 giây (>= 30s) để bài viết dài nhiều đoạn Lớp 3 xử lý trọn vẹn
+    const ocrAbortCtrl = new AbortController();
+    const ocrTimeoutId = setTimeout(() => ocrAbortCtrl.abort(), 65000);
+
     try {
+      const targetParagraphCount = targetPrompt
+        .trim()
+        .split(/\r?\n+/)
+        .map((p) => p.trim())
+        .filter(Boolean).length;
+      const shouldSplitRegions =
+        splitLongPageMode || currentLopId >= 3 || targetParagraphCount >= 2;
+
       const res = await fetchWithRegion(API_ENDPOINTS.OCR_CHINH_TA_HS, {
         method: "POST",
+        signal: ocrAbortCtrl.signal,
         body: JSON.stringify({
           image_base64: b64,
           mime_type: capturedImageMime || "image/jpeg",
           target_text: targetPrompt,
           careful_mode: slowCarefulMode,
+          lop_id: currentLopId,
+          split_long_page: shouldSplitRegions,
         }),
       });
+      clearTimeout(ocrTimeoutId);
 
       const rawText = await res.text();
+      // In thẳng chuỗi phản hồi gốc trước khi parse JSON để kiểm tra đầy đủ đoạn 1, đoạn 2 hoặc lỗi cắt cụt
+      console.log(
+        `📜 [OCR Client RAW HTTP response.text | Lớp ${currentLopId} | status=${res.status} | len=${rawText.length}]:`,
+        rawText
+      );
+
       let data: any = null;
       try {
         data = JSON.parse(rawText);
-      } catch {
+      } catch (parseErr) {
+        console.error("❌ Lỗi JSON.parse trên phản hồi OCR:", parseErr, rawText);
         data = null;
+      }
+
+      if (Array.isArray(data?.raw_responses)) {
+        data.raw_responses.forEach((seg: any) => {
+          console.log(
+            `📜 [Gemini Model RAW response.text | ${seg?.region} | finishReason=${seg?.finish_reason}]:\n`,
+            seg?.raw_text
+          );
+        });
       }
 
       if (!res.ok || !data?.success || typeof data?.transcribed_text !== "string") {
@@ -1578,12 +1729,17 @@ export default function DynamicSpellingStudentsScreen({
       setIsManualTextEdited(false);
       return { text: cleanTranscribed, words: wordsArr };
     } catch (err: any) {
+      clearTimeout(ocrTimeoutId);
+      const isAborted = err?.name === "AbortError";
       Alert.alert(
-        "Lỗi kết nối nhận dạng ảnh",
-        "Không gọi được API nhận dạng chữ viết tay (/api/ocr-chinh-ta-hs). Bạn hãy khởi động lại node backend/server.js hoặc nhập văn bản bài làm vào ô bên dưới nhé!"
+        isAborted ? "Quá thời gian chờ nhận dạng" : "Lỗi kết nối nhận dạng ảnh",
+        isAborted
+          ? "Ảnh bài làm dài và mất quá 65 giây để xử lý. Em hãy thử bấm quét lại với mạng ổn định hơn hoặc gõ bổ sung vào ô bên dưới nhé!"
+          : "Không gọi được API nhận dạng chữ viết tay (/api/ocr-chinh-ta-hs). Bạn hãy khởi động lại node backend/server.js hoặc nhập văn bản bài làm vào ô bên dưới nhé!"
       );
       return null;
     } finally {
+      clearTimeout(ocrTimeoutId);
       setIsOcrLoading(false);
     }
   };
@@ -2043,6 +2199,50 @@ export default function DynamicSpellingStudentsScreen({
                 </TouchableOpacity>
               </View>
             )}
+
+            {(currentLopId >= 3 || splitLongPageMode) && (
+              <View
+                style={[
+                  styles.carefulModeTopRow,
+                  {
+                    marginTop: 10,
+                    paddingTop: 10,
+                    borderTopWidth: 1,
+                    borderTopColor: "#BAE6FD",
+                  },
+                ]}
+              >
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.carefulModeTitle}>
+                    ✂️ Tách từng đoạn & Khử nhiễu ô ly (Bài dài Lớp {currentLopId})
+                  </Text>
+                  <Text style={styles.carefulModeSub}>
+                    Tăng nét mực 1500–2000px, bỏ qua chữ gạch xóa/khoanh tròn và quét đủ mọi đoạn văn
+                  </Text>
+                </View>
+                <TouchableOpacity
+                  style={[
+                    styles.carefulToggleBtn,
+                    splitLongPageMode
+                      ? styles.carefulToggleBtnOn
+                      : styles.carefulToggleBtnOff,
+                  ]}
+                  onPress={() => setSplitLongPageMode((prev) => !prev)}
+                  activeOpacity={0.8}
+                >
+                  <Text
+                    style={[
+                      styles.carefulToggleBtnText,
+                      splitLongPageMode
+                        ? { color: "#FFFFFF" }
+                        : { color: "#475569" },
+                    ]}
+                  >
+                    {splitLongPageMode ? "TÁCH ĐOẠN" : "1 TRANG"}
+                  </Text>
+                </TouchableOpacity>
+              </View>
+            )}
           </View>
 
           <TouchableOpacity
@@ -2332,12 +2532,12 @@ export default function DynamicSpellingStudentsScreen({
                       style={[
                         styles.circleHighlight,
                         {
-                          top: `${Math.max(0, Math.min(92, err.boxTopRatio * 100))}%`,
-                          left: `${Math.max(0, Math.min(92, err.boxLeftRatio * 100))}%`,
-                          width: `${Math.max(8, Math.min(48, err.boxWidthRatio * 100))}%`,
+                          top: `${Math.max(0, Math.min(96, err.boxTopRatio * 100))}%`,
+                          left: `${Math.max(0, Math.min(95, err.boxLeftRatio * 100))}%`,
+                          width: `${Math.max(5.5, Math.min(48, err.boxWidthRatio * 100))}%`,
                           height: `${Math.max(
-                            14,
-                            Math.min(45, (err.boxHeightRatio || 0.22) * 100)
+                            4.5,
+                            Math.min(45, (err.boxHeightRatio || 0.14) * 100)
                           )}%`,
                         },
                       ]}
