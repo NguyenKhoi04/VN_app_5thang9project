@@ -742,6 +742,52 @@ app.get('/api/yeu-cau-ocr', (req, res) => {
 // API NHẬN DẠNG CHỮ VIẾT TAY TIẾNG VIỆT TỪ ẢNH VỞ Ô LY (GEMINI VISION OCR)
 // Chế độ soi kỹ từng nét chữ, phụ âm đầu, vần, dấu thanh & vị trí đặt dấu thanh
 // ============================================================
+// Đọc kích thước pixel gốc (width, height) từ Buffer ảnh PNG hoặc JPEG để chuẩn hóa tọa độ khoanh lỗi 0..1000
+function getImageDimensionsFromBuffer(buf) {
+  try {
+    if (!Buffer.isBuffer(buf) || buf.length < 24) return null;
+    // PNG: 89 50 4E 47 ... IHDR width @16, height @20
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+      const w = buf.readUInt32BE(16);
+      const h = buf.readUInt32BE(20);
+      if (w > 0 && h > 0) return { width: w, height: h };
+    }
+    // JPEG: FF D8 ... quét marker SOF0/SOF1/SOF2 (C0, C1, C2)
+    if (buf[0] === 0xff && buf[1] === 0xd8) {
+      let offset = 2;
+      while (offset + 9 < buf.length) {
+        if (buf[offset] !== 0xff) {
+          offset++;
+          continue;
+        }
+        const marker = buf[offset + 1];
+        if (marker === 0xff) {
+          offset++;
+          continue;
+        }
+        if (marker === 0xd8 || marker === 0xd9) {
+          offset += 2;
+          continue;
+        }
+        const segLen = buf.readUInt16BE(offset + 2);
+        if (segLen < 2) break;
+        if (
+          marker === 0xc0 ||
+          marker === 0xc1 ||
+          marker === 0xc2 ||
+          marker === 0xc3
+        ) {
+          const h = buf.readUInt16BE(offset + 5);
+          const w = buf.readUInt16BE(offset + 7);
+          if (w > 0 && h > 0) return { width: w, height: h };
+        }
+        offset += 2 + segLen;
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
 app.post('/api/ocr-chinh-ta-hs', async (req, res) => {
   const {
     image_base64,
@@ -758,12 +804,7 @@ app.post('/api/ocr-chinh-ta-hs', async (req, res) => {
   }
 
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
-  if (!apiKey) {
-    return res.status(503).json({
-      success: false,
-      message: 'Chưa cấu hình GEMINI_API_KEY trong .env.local trên server.',
-    });
-  }
+  const ocrSpaceKey = (process.env.OCR_SPACE_API_KEY || 'K8717748334086388957').trim();
 
   const cleanBase64 = image_base64.replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/, '').trim();
   const detectedMime =
@@ -833,10 +874,132 @@ app.post('/api/ocr-chinh-ta-hs', async (req, res) => {
     };
   };
 
-  // Thử lần lượt các endpoint tương thích với cả AI Studio Key (AIza...) và Vertex AI Express Key (AQ....)
+  // Hàm gọi OCR.space API (https://api.ocr.space/parse/image) với khóa OCR_SPACE_API_KEY chính thức
+  const runOcrSpaceEngine2 = async () => {
+    if (!ocrSpaceKey) return null;
+    const imgBuf = Buffer.from(cleanBase64, 'base64');
+    const origDims = getImageDimensionsFromBuffer(imgBuf);
+
+    const formBody = new URLSearchParams();
+    formBody.append('apikey', ocrSpaceKey);
+    formBody.append('base64Image', `data:${detectedMime};base64,${cleanBase64}`);
+    formBody.append('OCREngine', '2');
+    formBody.append('scale', 'true');
+    formBody.append('detectOrientation', 'true');
+    formBody.append('isOverlayRequired', 'true');
+
+    const ctrl2 = new AbortController();
+    const timer2 = setTimeout(() => ctrl2.abort(), 30000);
+    try {
+      const ocrResp = await fetch('https://api.ocr.space/parse/image', {
+        method: 'POST',
+        headers: {
+          apikey: ocrSpaceKey,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: formBody.toString(),
+        signal: ctrl2.signal,
+      });
+      clearTimeout(timer2);
+
+      if (!ocrResp.ok) {
+        throw new Error(`OCR.space HTTP ${ocrResp.status}`);
+      }
+
+      const ocrJson = await ocrResp.json();
+      if (ocrJson?.IsErroredOnProcessing && !ocrJson?.ParsedResults?.length) {
+        const errMsg = Array.isArray(ocrJson?.ErrorMessage)
+          ? ocrJson.ErrorMessage.join('; ')
+          : String(ocrJson?.ErrorMessage || 'Lỗi xử lý OCR.space');
+        throw new Error(errMsg);
+      }
+
+      const parsedRes = ocrJson?.ParsedResults?.[0];
+      // Lọc bỏ hoàn toàn mọi dòng thông báo [Note: ... ocr.space ...] (nếu có)
+      const extractedText = String(parsedRes?.ParsedText || '')
+        .replace(/\[Note:[\s\S]*?ocr\.space[^\]]*\]\s*/gi, '')
+        .trim();
+
+      if (!extractedText) return null;
+
+      const linesOverlay = parsedRes?.TextOverlay?.Lines || [];
+      let obsMaxRight = 0;
+      let obsMaxBottom = 0;
+      linesOverlay.forEach((ln) => {
+        (ln?.Words || []).forEach((w) => {
+          obsMaxRight = Math.max(obsMaxRight, Number(w.Left || 0) + Number(w.Width || 0));
+          obsMaxBottom = Math.max(obsMaxBottom, Number(w.Top || 0) + Number(w.Height || 0));
+        });
+      });
+
+      // Tính khung kích thước chuẩn của ảnh (tự bù hệ số phóng đại khi scale=true)
+      let refW = origDims?.width || Math.max(obsMaxRight + 40, 1000);
+      let refH = origDims?.height || Math.max(obsMaxBottom + 40, 500);
+      if (origDims && (obsMaxRight > origDims.width * 1.04 || obsMaxBottom > origDims.height * 1.04)) {
+        const scaleFactor = Math.max(
+          Math.round(obsMaxRight / origDims.width),
+          Math.round(obsMaxBottom / origDims.height),
+          2
+        );
+        refW = origDims.width * scaleFactor;
+        refH = origDims.height * scaleFactor;
+      }
+
+      const overlayWords = [];
+      let validLineIdx = 0;
+      linesOverlay.forEach((ln) => {
+        // Bỏ qua các dòng watermark/note nếu có
+        const lineStr = String(ln?.LineText || '');
+        if (/ocr\.space\/ocrapi|helloworld/i.test(lineStr)) return;
+
+        const wordsInLine = (ln?.Words || []).filter((w) => String(w?.WordText || '').trim());
+        if (wordsInLine.length === 0) return;
+
+        wordsInLine.forEach((w, wi) => {
+          const wordTxt = String(w.WordText || '').trim();
+          overlayWords.push({
+            line_index: validLineIdx,
+            word_index: wi,
+            student_word: wordTxt,
+            bbox: {
+              ymin: Math.round((Number(w.Top || 0) / refH) * 1000),
+              xmin: Math.round((Number(w.Left || 0) / refW) * 1000),
+              ymax: Math.round(((Number(w.Top || 0) + Number(w.Height || 30)) / refH) * 1000),
+              xmax: Math.round(((Number(w.Left || 0) + Number(w.Width || 60)) / refW) * 1000),
+            },
+          });
+        });
+        validLineIdx += 1;
+      });
+
+      return {
+        success: true,
+        transcribed_text: extractedText,
+        confidence: 0.94,
+        words: overlayWords,
+        provider: 'ocr_space_engine2',
+      };
+    } catch (e) {
+      clearTimeout(timer2);
+      console.warn('⚠️ Lỗi gọi OCR.space:', e?.message || e);
+      return null;
+    }
+  };
+
+  // 1. Ưu tiên chạy thẳng OCR.space Engine 2 khi đã cấu hình khóa OCR_SPACE_API_KEY riêng (nhanh ~1.5s, không bị chờ lỗi 403 của Vertex)
+  if (ocrSpaceKey && ocrSpaceKey !== 'helloworld' && !apiKey.startsWith('AIza')) {
+    const fastOcrResult = await runOcrSpaceEngine2();
+    if (fastOcrResult) {
+      return res.json(fastOcrResult);
+    }
+  }
+
+  // 2. Gọi Gemini Vision (nếu có GEMINI_API_KEY hợp lệ dạng AIza... hoặc đã bật Vertex AI)
   const modelName = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
   const isVertexKey = apiKey.startsWith('AQ.');
-  const candidateEndpoints = isVertexKey
+  const candidateEndpoints = !apiKey
+    ? []
+    : isVertexKey
     ? [
         {
           url: `https://aiplatform.googleapis.com/v1/publishers/google/models/${modelName}:generateContent?key=${encodeURIComponent(apiKey)}`,
@@ -847,11 +1010,6 @@ app.post('/api/ocr-chinh-ta-hs', async (req, res) => {
           url: `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.0-flash:generateContent?key=${encodeURIComponent(apiKey)}`,
           headers: { 'Content-Type': 'application/json' },
           thinking: false,
-        },
-        {
-          url: `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent`,
-          headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
-          thinking: true,
         },
       ]
     : [
@@ -913,70 +1071,10 @@ app.post('/api/ocr-chinh-ta-hs', async (req, res) => {
     }
   }
 
-  // Dự phòng miễn phí qua OCR.space Engine 2 (hỗ trợ chữ viết tay & dấu tiếng Việt) khi GEMINI_API_KEY chưa bật API (403)
-  try {
-    const ocrSpaceKey = (process.env.OCR_SPACE_API_KEY || 'helloworld').trim();
-    const formBody = new URLSearchParams();
-    formBody.append('apikey', ocrSpaceKey);
-    formBody.append('base64Image', `data:${detectedMime};base64,${cleanBase64}`);
-    formBody.append('OCREngine', '2');
-    formBody.append('scale', 'true');
-    formBody.append('isOverlayRequired', 'true');
-
-    const ctrl2 = new AbortController();
-    const timer2 = setTimeout(() => ctrl2.abort(), 25000);
-    const ocrResp = await fetch('https://api.ocr.space/parse/image', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: formBody.toString(),
-      signal: ctrl2.signal,
-    });
-    clearTimeout(timer2);
-
-    if (ocrResp.ok) {
-      const ocrJson = await ocrResp.json();
-      const parsedRes = ocrJson?.ParsedResults?.[0];
-      const extractedText = String(parsedRes?.ParsedText || '').trim();
-      if (extractedText) {
-        // Trích xuất tọa độ từng từ từ TextOverlay của OCR.space (nếu có)
-        const linesOverlay = parsedRes?.TextOverlay?.Lines || [];
-        let maxRight = 1000;
-        let maxBottom = 500;
-        linesOverlay.forEach((ln) => {
-          (ln?.Words || []).forEach((w) => {
-            maxRight = Math.max(maxRight, Number(w.Left || 0) + Number(w.Width || 0) + 40);
-            maxBottom = Math.max(maxBottom, Number(w.Top || 0) + Number(w.Height || 0) + 40);
-          });
-        });
-
-        const overlayWords = [];
-        linesOverlay.forEach((ln, li) => {
-          (ln?.Words || []).forEach((w, wi) => {
-            overlayWords.push({
-              line_index: li,
-              word_index: wi,
-              student_word: String(w.WordText || '').trim(),
-              bbox: {
-                ymin: Math.round((Number(w.Top || 0) / maxBottom) * 1000),
-                xmin: Math.round((Number(w.Left || 0) / maxRight) * 1000),
-                ymax: Math.round(((Number(w.Top || 0) + Number(w.Height || 30)) / maxBottom) * 1000),
-                xmax: Math.round(((Number(w.Left || 0) + Number(w.Width || 60)) / maxRight) * 1000),
-              },
-            });
-          });
-        });
-
-        return res.json({
-          success: true,
-          transcribed_text: extractedText,
-          confidence: 0.88,
-          words: overlayWords,
-          provider: 'ocr_space_engine2',
-        });
-      }
-    }
-  } catch (fallbackErr) {
-    console.warn('⚠️ Dự phòng OCR.space cũng không khả dụng:', fallbackErr?.message);
+  // 3. Dự phòng cuối qua OCR.space Engine 2 (nếu bước 1 chưa chạy)
+  const fallbackOcrResult = await runOcrSpaceEngine2();
+  if (fallbackOcrResult) {
+    return res.json(fallbackOcrResult);
   }
 
   console.error('❌ Lỗi OCR chữ viết tay:', lastErrorMsg);
