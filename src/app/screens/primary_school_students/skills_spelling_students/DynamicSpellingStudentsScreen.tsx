@@ -239,7 +239,7 @@ const analyzeVietnameseWordDifference = (
       isExact: false,
       errorType: "thieu_tu",
       detail: `Bỏ sót chữ "${eNorm}" trong câu.`,
-      penalty: 0.5,
+      penalty: 1,
     };
   }
   if (sNorm && !eNorm) {
@@ -247,7 +247,7 @@ const analyzeVietnameseWordDifference = (
       isExact: false,
       errorType: "thua_tu",
       detail: `Viết dư chữ "${sNorm}" không có trong đề bài.`,
-      penalty: 0.5,
+      penalty: 1,
     };
   }
 
@@ -262,7 +262,7 @@ const analyzeVietnameseWordDifference = (
         isExact: false,
         errorType: "sai_viet_hoa",
         detail: `Lỗi viết hoa: viết "${sParts.core}" thay vì viết hoa "${eParts.core}".`,
-        penalty: 0.25,
+        penalty: 1,
       };
     }
 
@@ -279,7 +279,7 @@ const analyzeVietnameseWordDifference = (
         isExact: false,
         errorType: "sai_vi_tri_dau",
         detail: `Đặt sai vị trí dấu ${eDec.detectedTone}: dấu đặt trên chữ "${sDec.toneMarkedLetter}" ("${sParts.core}"), chuẩn phải đặt trên chữ "${eDec.toneMarkedLetter}" ("${eParts.core}").`,
-        penalty: 0.5,
+        penalty: 1,
       };
     }
 
@@ -290,14 +290,14 @@ const analyzeVietnameseWordDifference = (
           isExact: false,
           errorType: "sai_dau_thanh",
           detail: `Thiếu dấu thanh: viết "${sParts.core}" (thiếu dấu ${eDec.detectedTone} của chữ "${eParts.core}").`,
-          penalty: 0.5,
+          penalty: 1,
         };
       }
       return {
         isExact: false,
         errorType: "sai_dau_thanh",
         detail: `Sai dấu thanh: viết dấu ${sDec.detectedTone} ("${sParts.core}") thay vì dấu ${eDec.detectedTone} ("${eParts.core}").`,
-        penalty: 0.5,
+        penalty: 1,
       };
     }
 
@@ -311,7 +311,7 @@ const analyzeVietnameseWordDifference = (
         isExact: false,
         errorType: "sai_phu_am_dau",
         detail: `Sai phụ âm đầu: viết "${sDec.initial || "∅"}" ("${sParts.core}") thay vì phụ âm "${eDec.initial || "∅"}" ("${eParts.core}").`,
-        penalty: 0.5,
+        penalty: 1,
       };
     }
 
@@ -321,7 +321,7 @@ const analyzeVietnameseWordDifference = (
         isExact: false,
         errorType: "sai_van",
         detail: `Sai dấu phụ chữ cái / dấu thanh: viết "${sParts.core}" thay vì chuẩn "${eParts.core}".`,
-        penalty: 0.5,
+        penalty: 1,
       };
     }
 
@@ -331,7 +331,7 @@ const analyzeVietnameseWordDifference = (
         isExact: false,
         errorType: "sai_van",
         detail: `Sai vần: viết vần "${sDec.rimeWithTone}" ("${sParts.core}") thay vì vần "${eDec.rimeWithTone}" ("${eParts.core}").`,
-        penalty: 0.5,
+        penalty: 1,
       };
     }
 
@@ -339,7 +339,7 @@ const analyzeVietnameseWordDifference = (
       isExact: false,
       errorType: "sai_chinh_ta",
       detail: `Sai chính tả: viết "${sParts.core}" thay vì chữ chuẩn "${eParts.core}".`,
-      penalty: 0.5,
+      penalty: 1,
     };
   }
 
@@ -353,7 +353,7 @@ const analyzeVietnameseWordDifference = (
       detail: cleanSTrail
         ? `Sai dấu câu sau chữ "${eParts.core}": viết "${cleanSTrail}" thay vì "${cleanETrail}".`
         : `Thiếu dấu câu "${cleanETrail}" ngay sau chữ "${eParts.core}".`,
-      penalty: 0.25,
+      penalty: 1,
     };
   }
 
@@ -1215,7 +1215,7 @@ export default function DynamicSpellingStudentsScreen({
     targetText: string,
     aiWords: OcrWordFromAi[] = []
   ): ScoringResult => {
-    let score = 10.0;
+    let score = 10;
     const deductions: string[] = [];
     const errors: WordError[] = [];
     const tokens: InspectedWordToken[] = [];
@@ -1287,7 +1287,7 @@ export default function DynamicSpellingStudentsScreen({
       return null;
     };
 
-    let spellingDeduction = 0.0;
+    let spellingDeduction = 0;
     const totalLinesForFallback = Math.max(linePairs.length, 1);
 
     for (const lp of linePairs) {
@@ -1351,7 +1351,7 @@ export default function DynamicSpellingStudentsScreen({
           detail =
             cleanDbString(aiMeta.detail) ||
             `Phát hiện nét chữ chưa chuẩn ở từ "${sWord}" (chuẩn: "${tWord}").`;
-          penalty = 0.5;
+          penalty = 1;
         } else if (!isCorrect && aiMeta && cleanDbString(aiMeta.detail)) {
           // Bổ sung nhận xét nét viết tay từ AI nếu có
           detail = analysis.detail;
@@ -1380,7 +1380,7 @@ export default function DynamicSpellingStudentsScreen({
         if (!isCorrect) {
           spellingDeduction += penalty;
           deductions.push(
-            `❌ Dòng ${lp.lineIdx + 1}: ${detail} (trừ ${penalty.toFixed(2).replace(/\.00$/, ".0").replace(/0$/, "")} điểm)`
+            `❌ Dòng ${lp.lineIdx + 1}: ${detail} (trừ ${penalty} điểm)`
           );
           errors.push({
             lineIndex: lp.lineIdx,
@@ -1398,45 +1398,48 @@ export default function DynamicSpellingStudentsScreen({
       });
     }
 
-    spellingDeduction = Math.min(spellingDeduction, 8.0);
-    score = Math.max(0.0, Math.min(10.0, 10.0 - spellingDeduction));
-    score = Math.round(score * 10) / 10;
+    // Điểm số nguyên từ 1 đến 10 (không có điểm 0 và không có điểm thập phân)
+    spellingDeduction = Math.min(spellingDeduction, 9);
+    score =
+      errors.length === 0
+        ? 10
+        : Math.max(1, Math.min(9, Math.round(10 - spellingDeduction)));
 
     let rankCode = "A+";
-    let rankName = "Xuất sắc tuyệt đối";
+    let rankName = "Hoàn thành tốt";
     let badgeColor = "#16a34a";
     let rankDesc =
-      "Chữ viết hoàn hảo, đúng tuyệt đối từng chữ cái, dấu thanh và dấu câu.";
+      "Chữ viết hoàn hảo, đúng tuyệt đối từ ngữ và dấu câu. Bài viết sạch đẹp như in mẫu.";
 
-    if (!errors.length && score >= 9.9) {
+    if (score === 10) {
       rankCode = "A+";
-      rankName = "Xuất sắc tuyệt đối";
+      rankName = "Hoàn thành tốt";
       badgeColor = "#16a34a";
-    } else if (score >= 9.0) {
+      rankDesc =
+        "Chữ viết hoàn hảo, đúng tuyệt đối từ ngữ và dấu câu. Bài viết sạch đẹp như in mẫu.";
+    } else if (score === 9) {
       rankCode = "A";
-      rankName = "Xuất sắc";
+      rankName = "Hoàn thành tốt";
       badgeColor = "#16a34a";
-      rankDesc = `Bài viết rất tốt nhưng vẫn còn ${errors.length} lỗi nhỏ về chữ cái/dấu câu cần lưu ý sửa lại cho trọn vẹn.`;
-    } else if (score >= 8.0) {
+      rankDesc =
+        "Đúng mẫu chữ, nét viết trơn tru. Có thể có một lỗi rất nhỏ nhưng tổng thể xuất sắc.";
+    } else if (score >= 7 && score <= 8) {
       rankCode = "B+";
-      rankName = "Khá giỏi";
+      rankName = "Hoàn thành";
       badgeColor = "#2563eb";
-      rankDesc = `Con viết khá rõ chữ nhưng mắc ${errors.length} lỗi chính tả/dấu thanh. Con hãy xem kỹ từng chữ được khoanh đỏ bên dưới nhé!`;
-    } else if (score >= 7.0) {
+      rankDesc = "Chữ viết rõ ràng, mắc lỗi nhỏ ở một vài từ ngữ.";
+    } else if (score >= 5 && score <= 6) {
       rankCode = "B";
-      rankName = "Khá";
+      rankName = "Hoàn thành";
       badgeColor = "#ca8a04";
-      rankDesc = `Bài viết còn ${errors.length} lỗi chính tả. Con cần rèn thêm cách phân biệt phụ âm đầu và vị trí đặt dấu thanh.`;
-    } else if (score >= 5.0) {
-      rankCode = "C";
-      rankName = "Trung bình";
-      badgeColor = "#ea580c";
-      rankDesc = `Phát hiện ${errors.length} lỗi sai so với đề bài mẫu. Con hãy luyện viết lại các chữ bị khoanh đỏ nhé.`;
+      rankDesc = "Đúng mẫu cơ bản nhưng còn sai một số từ chính tả.";
     } else {
-      rankCode = "D";
-      rankName = "Cần cố gắng thêm";
+      // 1 <= score <= 4 (S < 5)
+      rankCode = "C";
+      rankName = "Chưa hoàn thành";
       badgeColor = "#dc2626";
-      rankDesc = `Bài viết còn sai hoặc thiếu nhiều chữ (${errors.length} lỗi). Con hãy nghe lại thật chậm và tập viết lại từng câu nhé!`;
+      rankDesc =
+        "Viết sai nhiều từ ngữ so với đề bài mẫu, cần rèn luyện thêm và chữ viết sai nhiều cấu trúc hoặc bỏ sót nhiều từ trong bài.";
     }
 
     const hasErrors = errors.length > 0 || deductions.length > 0;
